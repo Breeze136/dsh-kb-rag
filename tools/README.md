@@ -44,8 +44,9 @@ MDPI 的 `bm-verify` 令牌跟随尝试、Cloudflare/Akamai 挑战页识别(明�
 
 ## 3. 元数据修正(常用)
 
-引擎从 PDF 内部抓的标题/年份经常是错的(如 `Microsoft Word - xxx.doc`、`untitled`、错年份)。
-用 Crossref 权威数据一键修正:
+引擎从 PDF 内部抓的标题/年份经常是错的(如 `Microsoft Word - xxx.doc`、`untitled`、错年份),
+期刊名也常常抓不到(`journal` 列为空 → 参考文献写「期刊未记录」)。用 Crossref 权威数据一键修正
+(本脚本现在是引擎命令 `meta_fix` 的薄封装,只填空字段、离线不报错):
 
 ```powershell
 # --db 默认 <当前目录>/.kb/kb.sqlite,可用 --db 指定
@@ -61,6 +62,12 @@ python .\tools\kb_fix_meta.py 10.5555/12345684 --like "some distinctive title fr
 | `kb_list.py` | 列出知识库全部文献清单(输出 `doc_list.txt`,默认读 `<当前目录>/.kb/kb.sqlite`) |
 | `kb_cites.py` | 从库里文献的参考文献中抽取 Nature 系列引文(输出 `nature_cites.txt`) |
 | `kb_fix_meta.py` | 按 DOI 用 Crossref 修正元数据 |
+| `doi_pdf_browser.mjs` | 浏览器兜底下载:纯 HTTP 被 Cloudflare / 403 / 「需真实浏览器」拦下时开一个持久 profile 的真实 Edge 取 PDF。引擎会自动在 `tools/`、`scripts/`、同级目录找它;流程、按期刊的实测矩阵与跳过机制见 [`docs/skills/kb-fetch-browser.md`](../docs/skills/kb-fetch-browser.md) |
+| `dsh-session-dump.py` | 把 DSH 会话转录（`~/.dsh/sessions/**/session-*.jsonl.zstd`）解码成人读文本：按事件配对 `tool/call` 与 `tool/result`，默认写 UTF-8 文件（绕开 GBK 控制台乱码）。`--list` 列会话、`--workspace . --latest` 取本工作区最近一个 |
+| `sync-skills.mjs` | 把 `docs/skills/*.md`（skill 唯一真源）物化到 `agents/<host>/plugin/skills/<name>/SKILL.md` 与 `<DSH_HOME>/skills/`；作用域写在真源 front-matter（`hosts:` / `dsh:`）。改完 skill 跑一次；测试用 `--check --repo-only` 查漂移 |
+| `sync-host-guidance.mjs` | 把 `npm-package/lib/guidance.js` 镜像进 `plugin/host.js`;改提示词只改前者,再用 `node tools/sync-host-guidance.mjs`(测试查 `--check` 漂移) |
+| `kb_answer_figure.py` | 给 HTML 答案页补真实插图:从 PDF 按 `--bbox` / 自动候选裁图,压到内联上限,产出可直接 `--render` 的信封 |
+| `kb_type_preview.py` | 答案页排版令牌(`_ANS_TYPE`)的样张生成器:改风格只改那张表 |
 
 ## 目录约定(示例)
 

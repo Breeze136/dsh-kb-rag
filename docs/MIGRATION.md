@@ -1,6 +1,6 @@
 # kb-rag 数据库迁移文档（Schema Migration）
 
-> 版本：适用于插件 1.0.5 → 1.6.6+ 的升级场景，以及未来所有跨版本升级。
+> 版本：适用于插件 1.0.5 → **1.7.0** 的升级场景，以及未来所有跨版本升级。（当前版本 **1.7.0**；npm 上此前只发过 1.6.8，1.7.0 一次发布 1.6.8 之后的全部内容；内部批次 1.8.0/1.8.1/1.9.0 均未单独发布。）
 > 状态：**版本化迁移已在引擎实现并通过实测**（新库首建 / 旧库 v0→v4 自动迁移 / zotero_key 回填 / 检索回归），代码见 `kb_engine.py` 的 `_migrate()`；本文档同步记录设计约束与扩展方法。
 
 ---
@@ -18,7 +18,7 @@
 引擎每次连接时自动执行，实现在 `kb_engine.py` 的 `connect()` + `_migrate()`（`PRAGMA user_version` 门控，见 §4）：
 
 ```python
-SCHEMA_VERSION = 4          # 与 VERSION（代码版本）独立；v1 结构补齐 / v2 段落号 / v3 PDF 页码 / v4 解析器版本标记
+SCHEMA_VERSION = 6          # 与 VERSION（代码版本）独立；v1 结构补齐 / v2 段落号 / v3 PDF 页码 / v4 解析器版本标记 / v5 真实插图表 / v6 doc_type+publisher（书 vs 期刊论文）
 
 def connect(kb_root):
     root = Path(kb_root); root.mkdir(parents=True, exist_ok=True)
@@ -45,6 +45,7 @@ def connect(kb_root):
 |---|---|---|
 | 新增表 | `CREATE TABLE IF NOT EXISTS`（SCHEMA 幂等，每次连接都执行） | docs / chunks / vecs / cache |
 | 新增列 | `ALTER TABLE ... ADD COLUMN ...` + 按 `user_version` 门控的迁移块（只吞 `duplicate column`） | 1.5.0 `docs.zotero_key TEXT`；1.6.0 `chunks.para_start/para_end`；1.6.1 `chunks.page_start/page_end`；v4 `docs.indexed_with TEXT` |
+| 新增表 | 直接写进 `SCHEMA`（`CREATE TABLE IF NOT EXISTS`）+ 一个新 `if cur < N: db.executescript(SCHEMA)` 块 | v5 `figures` 表（真实插图） |
 
 ### 为什么安全
 
@@ -52,7 +53,7 @@ def connect(kb_root):
 2. **旧引擎写新库兼容**：旧版 INSERT 用显式列清单（不含新列）→ 新列落默认 NULL，不报错。
 3. **无版本门控的幂等**：迁移语句每次连接都执行，不依赖"当前 schema 版本"判断，因此重复运行/往返升级都无害。
 
-### 当前 schema（1.6.7，`user_version = 4`）
+### 当前 schema（1.7.0 起，`user_version = 5`）
 
 ```sql
 docs(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE,
@@ -66,9 +67,17 @@ chunks(id INTEGER PRIMARY KEY, doc_id REFERENCES docs ON DELETE CASCADE,
        page_start INTEGER, page_end INTEGER);                   -- 1.6.1 新增（v3）：PDF 物理页码
 vecs(chunk_id INTEGER PRIMARY KEY, vec BLOB NOT NULL);          -- float32 向量
 cache(key TEXT PRIMARY KEY, payload TEXT NOT NULL, created REAL NOT NULL);
+figures(id INTEGER PRIMARY KEY, doc_id INTEGER REFERENCES docs(id) ON DELETE CASCADE,
+        page INTEGER NOT NULL,                              -- PDF 物理页码（1 基，与 chunks.page_start 同一套）
+        idx INTEGER NOT NULL DEFAULT 1,                     -- 同页内序号
+        path TEXT NOT NULL,                                 -- **相对库根**：figures/<doc_id>/p012-f1.png
+        w INTEGER, h INTEGER, bytes INTEGER,
+        label TEXT, caption TEXT, created REAL NOT NULL);   -- v5 新增：真实插图
 ```
 
 旧数据的两组定位列为 NULL：段落号/页码是**入库时**从 PDF 文本层算出的，需对旧文档执行 `kb_ingest(force=true)` 重灌才有。`docs.indexed_with` 对旧行同样是 NULL，它不参与检索，只用于 `kb_stats` 报出 `stale_docs`（`kb_ingest(metadata_only=true)` 即可补齐该列，无需重灌）。
+
+`figures` 表是**纯加法**：旧库连接时自动建表（不重建、不动老数据），但老库的表是空的——插图只在入库/`kb_figures({all:true})` 时写。图片文件本身落盘在 `<kb_root>/figures/<doc_id>/`，**表里只存相对库根的路径**，所以整个 `.kb` 目录搬家/同步后仍能按路径取图；`clear` 会删图目录，`dedup` 会删被去重文档的图。
 
 ## 3. 升级注意事项（数据层面）
 
@@ -156,5 +165,6 @@ def _migrate(db):
 | 1.5.0 | docs 增 `zotero_key TEXT`（可空） | `ALTER TABLE` + try/except，连接时自动执行 |
 | 1.6.0 | `PRAGMA user_version` 门控；v1 = docs.zotero_key + 回填；v2 = chunks.para_start/para_end | `_migrate()` 版本化迁移（已实现，含迁移/健康提示；旧行段落号为 NULL，force 重入库恢复） |
 | 1.6.1 | v3 = chunks.page_start/page_end（PDF 物理页码锚点，Zotero `?page=N` 跳页） | 同上，新增 `if cur < 3` 块（旧行页码为 NULL，force 重入库恢复） |
-| v4（本版） | v4 = docs.indexed_with（写入该行的解析器版本 `VERSION/revN`，用于检测"老数据是用旧解析器写的"） | 同上，新增 `if cur < 4` 块（旧行为 NULL，`kb_stats` 据此报 `stale_docs`；`kb_ingest(metadata_only=true)` 即可原地补齐，无需重灌） |
+| v4（1.6.6 起） | v4 = docs.indexed_with（写入该行的解析器版本 `VERSION/revN`，用于检测"老数据是用旧解析器写的"） | 同上，新增 `if cur < 4` 块（旧行为 NULL，`kb_stats` 据此报 `stale_docs`；`kb_ingest(metadata_only=true)` 即可原地补齐，无需重灌） |
+| 1.6.8 | **无 schema 变更**（`user_version` 仍为 4，`PARSER_REV` 仍为 5） | 不需要迁移；升级只换插件与引擎文件，旧 `.kb` 直接打开 |
 | 未来 | （示例）改类型/删列 / refs 引文表（方案 B） | 在 `_migrate()` 新增 `if cur < N` 块（4.1 骨架） |

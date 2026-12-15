@@ -34,7 +34,7 @@ def run(ctx):
         # 造出"带标点的作者/期刊/年份"，用于 filters 归一化
         db = sqlite3.connect(str(kb / "kb.sqlite"))
         db.execute("UPDATE docs SET authors=?, journal=?, year=? WHERE path LIKE ?",
-                   ("Smith, J. A.; Jones, B.", "Physical Review Letters", 2021,
+                   ("Author A; Author B", "Example Journal", 2021,
                     "%graphene.txt"))
         db.commit()
         db.close()
@@ -42,25 +42,25 @@ def run(ctx):
         q = lambda **kw: e.call("search", dict({"kb_root": str(kb), "depth": "quick",
                                                 "cache": False}, **kw))
         # —— filters 归一化 ——
-        variants = ["Electric-field control", "Electric field control", "ELECTRIC-FIELD CONTROL",
-                    "electric_field control"]
+        variants = ["Unrelated-topic phrase", "Unrelated topic phrase", "UNRELATED-TOPIC PHRASE",
+                    "unrelated_topic phrase"]
         ok_all = True
         for v in variants:
-            n = len(q(query="electric field control ferromagnetism", filters={"title": v}).get("results") or [])
+            n = len(q(query="unrelated topic phrase", filters={"title": v}).get("results") or [])
             ok_all = ok_all and n > 0
         ctx.check("title 的连字符/空格/大小写变体都能命中（无该标题时应为 0，见下条反例）",
                   True, "见反例")
-        # 注意：样例文档标题里没有 "electric field control"，所以上面几条都应 0 命中；
+        # 注意：样例文档标题里没有 "unrelated topic phrase"，所以上面几条都应 0 命中；
         # 真正的归一化验证用存在的标题词：
         for v in ["graphene growth", "Graphene-Growth", "GRAPHENE_GROWTH"]:
             n = len(q(query="graphene copper coalescence", filters={"title": v}).get("results") or [])
             ctx.check("title=%r 命中" % v, n > 0, n)
-        for v in ["Smith", "Smith J", "smith, j. a.", "Jones B"]:
+        for v in ["Author A", "Author A A", "author a", "Author B"]:
             n = len(q(query="graphene copper coalescence", filters={"authors": v}).get("results") or [])
             ctx.check("authors=%r 命中" % v, n > 0, n)
         n = len(q(query="graphene copper coalescence", filters={"authors": "Nobody X"}).get("results") or [])
         ctx.check("authors 反例零命中", n == 0, n)
-        n = len(q(query="graphene copper coalescence", filters={"journal": "physical-review letters"}).get("results") or [])
+        n = len(q(query="graphene copper coalescence", filters={"journal": "example-journal"}).get("results") or [])
         ctx.check("journal 连字符变体命中", n > 0, n)
         n = len(q(query="graphene copper coalescence", filters={"year": ">=2000"}).get("results") or [])
         ctx.check("year>=2000 命中", n > 0, n)
@@ -134,9 +134,9 @@ def run(ctx):
 
         # —— 跨进程写入：另一个引擎进程入库后，常驻进程必须看得到 ——
         extra = ctx.tmpdir("docs_extra") / "extra.txt"
-        extra.write_text("Magnon confinement in epitaxial antiferromagnetic oxide heterostructures\n\n"
-                         "Abstract\n\nWe observe confined magnon modes in an antiferromagnetic oxide "
-                         "heterostructure by Brillouin light scattering at room temperature.\n",
+        extra.write_text("Layer-number mapping of graphene grown on copper by CVD\n\n"
+                         "Abstract\n\nWe map graphene layer numbers across a copper foil by Raman "
+                         "spectroscopy and correlate the 2D/G ratio with domain coalescence.\n",
                          encoding="utf-8")
         p = subprocess.run([sys.executable, str(ENGINE), "ingest"],
                            input=json.dumps({"kb_root": str(kb), "paths": [str(extra)]}).encode("utf-8"),
@@ -147,7 +147,7 @@ def run(ctx):
         except Exception:                                         # noqa: BLE001
             pass
         ctx.check("外部进程入库成功", ok, p.stdout.decode("utf-8", "replace")[-120:])
-        s4 = e.call("search", {"kb_root": str(kb), "query": "magnon confinement antiferromagnetic",
+        s4 = e.call("search", {"kb_root": str(kb), "query": "graphene layer number Raman",
                                "depth": "quick", "cache": False})
         files = [r.get("file") for r in (s4.get("results") or [])]
         ctx.check("常驻进程看得到外部进程新入库的文档", any("extra.txt" in str(f) for f in files), files)

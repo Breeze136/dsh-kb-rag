@@ -1,0 +1,41 @@
+{
+  "id": "codex",
+  "displayName": "Codex",
+  "status": "verified",
+  "version": 1,
+  "detect": {
+    "commands": ["codex"],
+    "versionArgs": ["--version"],
+    "minVersion": "0.160.0",
+    "features": ["plugin", "mcp"]
+  },
+  "install": {
+    "marketplace": {
+      "source": "{{MARKETPLACE_DIR}}",
+      "name": "dsh-kb-rag",
+      "addArgs": ["plugin", "marketplace", "add", "{{source}}"],
+      "listArgs": ["plugin", "marketplace", "list"]
+    },
+    "plugin": {
+      "selector": "kb-rag@dsh-kb-rag",
+      "addArgs": ["plugin", "add", "{{selector}}"],
+      "verifyArgs": ["plugin", "list"]
+    },
+    "mcp": {
+      "serverName": "kb-rag",
+      "verifyArgs": ["mcp", "list"]
+    },
+    "uninstallArgs": ["plugin", "remove", "kb-rag@dsh-kb-rag"],
+    "marketplaceRemoveArgs": ["plugin", "marketplace", "remove", "dsh-kb-rag"]
+  },
+  "ui": {
+    "capabilities": ["terminal", "mcp-app"],
+    "format": "terminal",
+    "width": 100,
+    "color": true
+  },
+  "env": {
+    "KB_MCP_FORMAT": "{{FORMAT}}",
+    "KB_RAG_ROOT": "{{KB_ROOT}}"
+  }
+}

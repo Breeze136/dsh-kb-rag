@@ -1,0 +1,14 @@
+# claim-map：全流程的脊柱。一条 claim 一句论断。
+- id: C-001
+  section: intro
+  text_zh: "TODO: 论断级句子"
+  text_en: ""
+  type: background            # measurement | mechanism | comparison | method | background
+  strength: observation       # observation | inference | hypothesis
+  evidence: []                # ["EV-0001"]
+  verify: n/a                 # matched | author_claim | mismatch | not_found | n/a
+  status: needs_evidence      # supported | author_claim | needs_evidence | contested | dropped
+  to_write: true
+  gate: blocked
+  note: ""
+  updated: "2026-12-01"

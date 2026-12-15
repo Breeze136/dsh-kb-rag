@@ -13,7 +13,7 @@ const { ctx, registered, commands } = makeCtx();
 mod.apply(ctx);
 
 rep.check('inject 含 subprocess（issue #1）', mod.inject.includes('subprocess'), JSON.stringify(mod.inject));
-rep.check('注册 10 个工具', registered.length === 10, registered.map((t) => t.name).join(' '));
+rep.check('注册 15 个工具', registered.length === 15, registered.map((t) => t.name).join(' '));
 const byName = Object.fromEntries(registered.map((t) => [t.name, t]));
 const namesNow = () => registered.map((t) => t.name);
 
@@ -24,6 +24,17 @@ for (const n of ['kb_search', 'kb_rag']) {
   rep.check(n + ' 描述含深挖指引（描述注册时定死，两档都要交代）', /thorough/.test(d));
 }
 rep.check('kb_stats 未被注入纪律', !(byName.kb_stats.description || '').includes('调用纪律'));
+// 1.8.0 真实插图：kb_figures 的渲染必须把引擎给的 md 原样带出来 —— 少这一行，图永远进不了对话。
+// （kbWrap 的 KB BEGIN/END 包裹不动 md 本体，所以直接按 JSON 文本匹配即可。）
+const figText = JSON.stringify(byName.kb_figures.output.render({}, {
+  ok: true, doc: { id: 12, title: 'T' },
+  figures: [{ page: 6, label: 'Fig 6', w: 640, h: 480, bytes: 120 * 1024,
+    md: '![Fig 6 · p.6](<C:/kb/figures/12/p006-f1.png>)', caption: 'cap' }],
+}));
+rep.check('kb_figures 渲染出可直接粘贴的 md（原样保留）',
+  /!\[Fig 6 · p\.6\]\(<C:\/kb\/figures\/12\/p006-f1\.png>\)/.test(figText), figText.slice(0, 160));
+rep.check('kb_figures 渲染图注与尺寸', /↳ 图注：cap/.test(figText) && /640×480/.test(figText));
+rep.check('kb_figures 渲染结尾提示（只贴 1–2 张）', /只贴与结论直接相关的 1–2 张/.test(figText));
 
 // 渲染层
 const renderSearch = byName.kb_search.output.render;
@@ -104,7 +115,7 @@ rep.check('commands.register 调用 1 次', commands.length === 1, commands.leng
 const kb = commands[0];
 const inv = (id, raw) => ({ agent: { id }, rawInput: ' ' + raw });
 const rStatus = await kb.handler(inv('S1', 'status'));
-rep.check('status 返回状态卡', rStatus.kind === 'success' && /工具注册数：10/.test(rStatus.text));
+rep.check('status 返回状态卡', rStatus.kind === 'success' && /工具注册数：15/.test(rStatus.text));
 const rBoth = await kb.handler(inv('S1', 'both'));
 const rS1 = await kb.handler(inv('S1', 'status'));
 const rS2 = await kb.handler(inv('S2', 'status'));
@@ -134,17 +145,18 @@ rep.check('硬关闭：状态卡写"硬关闭"而不是"软关闭"',
   /硬关闭/.test(hardStatus) && !/软关闭/.test(hardStatus), hardStatus.split('\n')[2]);
 rep.check('硬关闭后工具数 0', namesNow().length === 0, namesNow().length);
 await kb.handler(inv('S1', 'on'));
-rep.check('on 后 10 个工具回来且无重名',
-  namesNow().length === 10 && new Set(namesNow()).size === 10, namesNow().length);
+rep.check('on 后 15 个工具回来且无重名',
+  namesNow().length === 15 && new Set(namesNow()).size === 15, namesNow().length);
 const rHalf = await kb.handler(inv('S1', 'off search'));
 rep.check('半关闭文案', /半关闭/.test(rHalf.text));
 const halfStatus = (await kb.handler(inv('S1', 'status'))).text;
-rep.check('半关闭：状态卡写"仅检索工具"而不是笼统的"开"',
-  /仅检索工具/.test(halfStatus), halfStatus.split('\n')[2]);
+rep.check('半关闭：状态卡写"检索工具已卸载、入库/统计仍可用"（不再写反）',
+  /半关闭：检索工具已卸载/.test(halfStatus) && /入库\/统计仍可用/.test(halfStatus),
+  halfStatus.split('\n')[2]);
 rep.check('半关闭只撤检索工具',
   !namesNow().includes('kb_search') && namesNow().includes('kb_ingest'), namesNow().join(','));
 await kb.handler(inv('S1', 'on'));
-rep.check('半关闭后 on 能补齐 10 个（回归过）', namesNow().length === 10, namesNow().length);
+rep.check('半关闭后 on 能补齐 15 个（回归过）', namesNow().length === 15, namesNow().length);
 
 // 深挖模式
 const rTh = await kb.handler(inv('S3', 'thorough'));
@@ -153,5 +165,63 @@ rep.check('kb_scope 回报 diligence', (await byName.kb_scope.execute({}, { agen
 const thText = JSON.stringify(renderSearch({}, Object.assign({ __session: 'X', __diligence: 'thorough' }, noHit)));
 rep.check('深挖档把无命中转成补库指引', /深挖模式/.test(thText) && /kb_fetch/.test(thText));
 rep.check('默认档不出现深挖指引', !/深挖模式/.test(nhText));
+
+// ── 首次准备（1.8.0）：模型下载 + 入库进度的会话层 ─────────────────────────────
+// 这一层的判定全在渲染/命令侧（真下载要联网，另见 suites/s_models.py 与 README 的
+// 手动验收步骤），所以在 stub ctx（没有 jobs 服务、subprocess 一 spawn 就抛）下就能验。
+const renderIngestTool = byName.kb_ingest.output.render;
+const setupBlocked = { ok: true, setup_required: true, started: true, job_id: 'kb-setup-0123456789abcdef',
+  note: '首次使用：已在后台开始下载 BAAI/bge-small-zh-v1.5（约 95MB）。' };
+const blockedText = JSON.stringify(renderIngestTool({}, setupBlocked));
+rep.check('首次准备：被门挡住时渲染成"首次准备"而不是"入库完成 0 篇"',
+  /首次准备/.test(blockedText) && !/入库完成/.test(blockedText), blockedText.slice(0, 120));
+rep.check('首次准备：给出进度任务 id', /kb-setup-0123456789abcdef/.test(blockedText));
+
+const deferredText = JSON.stringify(renderIngestTool({}, Object.assign({}, setupBlocked, { deferred: true, started: false })));
+rep.check('首次准备：用户选"稍后"时说明本次未入库', /没有入库/.test(deferredText), deferredText.slice(0, 120));
+
+const bgText = JSON.stringify(renderIngestTool({}, { ok: true, background: true, job_id: 'abcdef123456',
+  pending_files: 12, progress_job: 'kb-ingest-0123456789abcdef' }));
+rep.check('后台入库：指向会话头部任务面板', /实时进度/.test(bgText) && /后台任务/.test(bgText), bgText.slice(0, 160));
+
+// 检索侧：缺模型时"降级 + 下载中"的提示必须跟到结果里（withNotes 的统一出口）
+const degradedSetup = { ok: true, __session: 'X', depth: 'quick', mode_used: 'keyword', ms: 90,
+  results: [{ title: 'T', score: 0.4 }],
+  __setup: ['**首次准备** · BAAI/bge-small-zh-v1.5（约 95MB）未下载 → 本次按纯关键词检索返回（不阻塞）。'],
+  __setupJob: 'kb-setup-0123456789abcdef' };
+const degradedText = JSON.stringify(renderSearch({}, degradedSetup));
+rep.check('检索降级：结果里带首次准备说明', /首次准备/.test(degradedText) && /纯关键词/.test(degradedText));
+rep.check('检索降级：结果里给出进度任务 id', /kb-setup-0123456789abcdef/.test(degradedText));
+
+// kb_stats：体检结论（还缺什么/多大/是否在下载）
+const statsSetup = Object.assign({}, {
+  ok: true, docs: 0, chunks: 0, vectors: 0,
+  models_setup: { ready: false, first_run: true, missing_bytes: 95 * 1024 * 1024, downloading: [],
+    roles: { embed: { label: '嵌入模型', name: 'BAAI/bge-small-zh-v1.5', ready: false, bytes_hint: 95 * 1024 * 1024 },
+             rerank: { label: '精排模型', name: 'BAAI/bge-reranker-base', ready: true, bytes_hint: 1100 * 1024 * 1024 } } },
+});
+const statsText = JSON.stringify(byName.kb_stats.output.render({}, statsSetup));
+rep.check('kb_stats：首次准备一节写出缺哪个模型与体积',
+  /首次准备/.test(statsText) && /95MB/.test(statsText), statsText.slice(0, 160));
+
+// /kb setup：没有 jobs 服务时必须如实说明"后台通道不可用"，而不是假装开始了
+const rSetup = await kb.handler(inv('S9', 'setup embed'));
+rep.check('/kb setup 在无 jobs 时如实降级', /后台任务通道不可用/.test(rSetup.text), rSetup.text.slice(0, 120));
+const rSetupStatus = await kb.handler(inv('S9', 'status'));
+rep.check('/kb status 提示 /kb setup 入口', /\/kb setup/.test(rSetupStatus.text), rSetupStatus.text.slice(0, 200));
+
+// 提示层：首次准备期间把"立刻重试"换成"等后台任务"（规则在 guidance.js 的 setup-wait）
+const g = await import(pathToFileURL(join(dir, 'lib', 'guidance.js')).href);
+const notes = g.resultNotes('kb_ingest', { ok: true, setup_required: true, job_id: 'kb-setup-0123456789abcdef' },
+  g.makeThrottle(() => undefined, () => undefined), { diligence: 'normal' });
+rep.check('提示层：首次准备触发 setup-wait', notes.fired.includes('setup-wait'), JSON.stringify(notes.fired));
+rep.check('提示层：setup-wait 要求先 job_output 等待而不是立刻重试',
+  notes.lines.some((l) => /job_output/.test(l) && /不要立刻重试/.test(l)), notes.lines.join(' / '));
+
+// 进度条组件：客户端半边必须有确定/不确定两种形态（npm 半边由 s_client_half 覆盖）
+const clientSrc = rep.readText('npm-package/lib/client.js');
+rep.check('客户端：进度条组件存在且两种形态都在',
+  /function Bar\(props\)/.test(clientSrc) && /kbRagBar/.test(clientSrc), clientSrc.length);
+rep.check('客户端：首次准备卡片指向会话头部任务面板', /后台任务/.test(clientSrc));
 
 rep.finish();

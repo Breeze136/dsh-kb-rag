@@ -1,0 +1,21 @@
+{
+  "//": "Codex 插件市场清单（agents/codex/marketplace/.agents/plugins/marketplace.json）。source.path 是相对本文件所在市场根目录的路径，指向的是「物化目标」而不是仓库里的原始位置：安装器（agents/lib/materialize.mjs）会把 agents/codex/plugin/ 整个目录拷成 <marketplace>/plugins/kb-rag，并把 .mcp.json 里的 {{PYTHON}} / {{FORMAT}} / {{KB_ROOT}} 替换掉；仓库里对应的源目录是 agents/codex/plugin/。codex plugin add 会把该目录再拷贝到 ~/.codex/plugins/cache/dsh-kb-rag/kb-rag/<version>/ 下运行。仓库里没有 plugins/kb-rag 这个目录是正常的——它只存在于物化后的市场里。",
+  "name": "dsh-kb-rag",
+  "interface": {
+    "displayName": "kb-rag 文献知识库"
+  },
+  "plugins": [
+    {
+      "name": "kb-rag",
+      "source": {
+        "source": "local",
+        "path": "./plugins/kb-rag"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Education & Research"
+    }
+  ]
+}

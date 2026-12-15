@@ -1,12 +1,138 @@
 # 未完成事项与审计记录（BACKLOG）
 
+> **当前版本 1.7.0。** 本文是工作台账：下文出现的「批 1」「1.8.0」「1.8.1」「1.9.0」等是**当时的工作批次编号**，不是发布版本
+> （npm 上此前只发过 1.6.8；这些批次全部随 1.7.0 一起发布）。现行安装与升级见 [INSTALL.md](INSTALL.md)。
+>
 > 本文件记录**尚未修复**的已知问题、待验证项与验证方法。
 > 已发布的变更写 [`CHANGELOG.md`](../CHANGELOG.md)；发布流程与隐私约定写 [`AGENTS.md`](../AGENTS.md)。
-> 最近更新：1.6.7。
+> 最近更新：**2026-12-06**（版本定稿 1.7.0：原 `[Unreleased·批 1–5]` / `[Unreleased·首装]` / `[Unreleased]` 各块与四个内部批次已合并进 CHANGELOG 的单一 `[1.7.0]`；本文件的批次编号保留原样）。
 
 ---
 
-## 0. 1.6.7 处置记录（两条第三方 issue + 本轮审计）
+## 0z. 1.7.0 处置记录
+
+1.7.0（证据层 + 多 agent 适配层）落地后，本文件里两处结论已经过期，先在这里订正，再往下按版本读。
+
+### 0z.1 已关闭
+
+| 原条目 | 1.7.0 的处置 |
+|---|---|
+| **§2.12 相关性判定：库外问题仍被当成库内证据**（原标"发布后第一优先"） | **已修**。改判据而不是调阈值：`missing >= 1`（查询实词在语料里根本不存在）与「精排前 5 名里过地板 0.10 的块数 < 2」两道闸门，任一命中即判无关。58 条标定（库内 20 / 库外 30 / 泛词 8）：库外漏出 **11/30 → 1/30**，库内降级 **0/20**。`KB_RELEVANCE_RULE=0` 可整体退回旧行为（中文查询没有标定样本）。`best_doc` 仍只暴露不参与判定（语料含整本书 → 恒为 1.0，8 类改进最好一档缝隙只有 0.003）。 |
+| **§2.6 的 `metadata_only` 通道**、**§2.8 ④ 文档写清 `journal` 来源** | 1.6.6 / 1.6.7 已落地，此处仅确认 1.7.0 未回退 |
+| 工具链：`tests/run.py` 前置检查在 Windows 检出上恒失败 | **已修**：`tools/sync-host-guidance.mjs` 的 `--check` 归一化行尾（详见 CHANGELOG 修复段）。这是**误报**——HEAD 里的镜像块本来逐字正确，`core.autocrlf=true` 把文件换成 CRLF 后比对必然不等 |
+| 发布前隐私扫描（tracked 文件里的本机绝对路径） | **已清**：5 个文件（`agents/{claude-code,codex}/README.md`、`docs/CODEX-ONECLICK-PLAN.md` 及 npm 副本）换成 `<仓库根目录>` / `<repo>` 占位 |
+| npm 包不带一键安装入口 | **已补**：`files` 加 `install.cmd` / `install-codex.cmd` / `scripts/install-codex.ps1` / `scripts/mcp_smoke.py`，prepack 的 `sync-agents.mjs` 一并同步 |
+
+| 真机安装链路的四个 bug | **已修**（2026-11-17，本机 codex-cli 0.163.0 / Python 3.12 / 系统 mcp 2.1.1 实测）：① 依赖探针被 `fitz` 的 stdout 警告污染 → 全部依赖误报缺失（改走文件）；② mcp 2.x 装得上但 server 起不来（探针查主版本 + 把 `mcp<2` 装进插件自带 `mcp1/`）；③ `codex plugin add` 同版本 no-op，物化目录改了运行时不刷新（比对缓存 + 自动重登记）；④ `-Doctor` 会顺手装插件（改为真只读）。详见 CHANGELOG「修复」段 |
+| DSH 侧真机载入 | **已验**（2026-11-17）：本地 tarball `dsh-kb-rag-1.7.0.tgz` 装进 `web` profile 后，`dsh --profile web` 打印 `[kb-rag] static tools registered (v1.7.0)`，11 个工具（含 `kb_verify`）与 `/kb` 命令就位、Python 依赖 OK。桌面端 `desktop` profile 由 Electron 独占，命令行装不了（`managed exclusively by the Electron application`），升级只能走插件面板 —— 这条已写进 UPGRADE-1.7.0 |
+| 测试夹具里的「第二/第三份 host 实现」 | **已删**：`hosthalf/`（含 `pkg/lib/*.js` 与 `pkg/node_modules/**`）与 `tests/pkg/` 都是某次在仓库根跑用例留下的产物，`preparePkg()` 每轮从 `npm-package/lib/` 现生成、从不读它们；`hosthalf/pkg/lib` 更停在 1.6.8、缺整层首次准备，`s_host_half` 拿它当 oracle 等于用过期快照判「两半一致」。删掉 70 个 tracked 文件（含 6 个 `.dshpurge.bak`），`s_host_half` 改为在沙箱里现生成 `statichalf/pkg` |
+
+### 0z.2 1.7.0 未覆盖、仍然开着
+
+| 来源 | 未完成项 | 现状 |
+|---|---|---|
+| 1.6.8 已知限制 #1 | 同 DOI 多副本仍按 sha256 去重 | `cmd_dedup` 仍 `GROUP BY sha256`；入库查重仍 `WHERE sha256 = ?`；`_fetch_place` 只在同 hash 时折叠。论文级聚类（DOI / 归一化标题 + 首作者 + 年份）没做 |
+| 1.6.8 已知限制 #2 | Nature 式无标题正文整篇 Front matter | 章节识别仍是行首正则表（`kb_engine.py:146-151`），无 span 字号/加粗版式识别；`PARSER_REV` 仍 5 |
+| 1.6.8 已知限制 #3 | Springer Nature 登录页拦截 | 抓取顺序仍 arXiv → 出版商 → `citation_pdf_url` → Unpaywall → Crossref；无 PMC/机构仓储优先、无按域名成功率 |
+| §0 #6 | `/kb doctor`、i18n、答案页三档 | `doctor` 在 `kb_engine.py` / `npm-package/lib/index.js` / `plugin/host.js` **零实现** |
+| 一键安装计划 P0-P5 | 见内部实施计划 §2（未随公开仓库发布） | P0 `-Venv` 依赖仍单条 `pip install -r`（没拆四步、无落盘日志）；P1 冒烟断言仍写"模板被裁过？"；P4 无 oneclick 测试套件；P5 `-Uninstall` 未单跑。P2/P3 本轮已补齐 |
+| §0a #1 | 首次准备层只在 npm 半边 | `plugin/host.js` 里 `models_download` / `/kb setup` / `progress_job` 仍**零命中**（表头却已标 v1.7.0）。仓库里的「第三份实现」已清（见 0z.1），所以这条现在的形态就是二选一：把 host 半边从 `npm-package/lib/index.js` 同步生成，或正式 deprecated 动态形态 |
+| §0a #2 | 客户端卡片拿不到实时百分比 | 仍只能画不确定条 |
+| 自带 mcp 运行时只在 Codex 一键安装器里 | Windows 的 `install-codex.ps1` 会检测 `mcp` 主版本、把 `mcp<2` 装进插件 `mcp1/`；npm 那条（`agents/install.mjs --agent codex|claude-code`）还没有等价逻辑 —— 宿主 python 是 mcp 2.x 时，用 npm 装出来的插件仍会 `ModuleNotFoundError`。`server.py` 里的引导是通用的，缺的是安装器判断「要不要 vendor」 |
+
+---
+
+## 0z.3 2026-11-30 → 12-04 外部审计：修复进度与待办
+
+一次覆盖全仓的外部审计提了 **68 项**。已修 47 项，分五批落地（每批都是「先复现 → 改 → 回归」
+三步，改完的写进 [`CHANGELOG.md`](../CHANGELOG.md)）。本节只记**未完成**的部分；
+已完成条目的验收证据在 CHANGELOG 对应段（标了审计编号）。
+
+### 0z.3.1 已修（47 项，供查重）
+
+| 批次 | 提交 | 覆盖 | 条数 |
+|---|---|---|---|
+| 首装判定 | `df4c304` | 结构集/必需工具口径、引擎自检、`--models`、空库首查文案、`kb_mcp_status` 模型缓存段、`embedding_error` 真原因、`--help` 接管、prepack 名单与 stdout、测试基建 | 12 |
+| 批 1 数据正确性 | `df4c304` | 缓存身份与 `_MEM_CACHE` 失效、`metadata_only` 不洗白 `indexed_with`、References 区间终止、空实词契约、`year` 区间、`depth/mode` 校验、MCP 失败不伪装成功、`kb_fetch` 走 `_root()` | 10 |
+| 批 2 答案页 | `b71163a` | `</style>` 大小写注入、`_ans_sup`/`body class` 注入、selfcheck 白名单与假报警、`isfinite`、TeX 乘号、区间/负值条、单序列图、块类型归一、校验器、缺失 CSS 层 | 12 |
+| 批 3 插件两半 | `feeae3d` | 默认深度 deep→quick、`/kb save` 回填、10 个工具关闭态、`answer_file` 回显、探针/首备 meta、`kb_zotero` withNotes、`kb_rag` cache 参数 | 8 |
+| 批 4 MCP 终端面 | `c954819` | 终端 `kb_status` 读 `result.totals` + 列文件 + 打失败原因、markdown 失败信封、缺 `section` 不崩、`_emit` 渲染兜底 | 5 |
+
+### 0z.3.2 待做：批 5（进程与安装链，12 项）
+
+> **2026-12-04 更新**：已关闭 7 条（#40、#44、#56、#63/64、#66、#67、#68，证据见 §0z.3.4）；
+> 下表保留原文供对照，**仍开着的是 #43、#45、#46、#53、#58**。
+
+| # | 问题 | 现状（代码位置） | 验收方法 |
+|---|---|---|---|
+| 40 | `serve` 命令表缺 `answer` / `models_download` | `kb_engine.py` `main()` 的 usage 与 dispatch 表不一致；`/kb answer` 类调用靠约定而非表 | `python kb_engine.py 2>&1 \| head` 应列出全部子命令；逐个 `echo '{}' \| python kb_engine.py <cmd>` 不报 unknown |
+| 43 | prepack 依赖仓库根 | `npm-package/scripts/sync-agents.mjs` 读 `../agents`：把 `npm-package/` 单独拷出来 `npm pack` 会失败 | 隔离目录只留 `npm-package/` 跑 `npm pack --dry-run` 应成功（或安装器报明确提示） |
+| 44 | 引擎调用无超时 | `mcp-server/engine_client.py` `call()` 只靠宿主 `tool_timeout_sec`（3600s）；引擎挂死时调用方无超时保护 | 构造 sleep 的假引擎，`call()` 应在设定超时后返回错误而不是挂住 |
+| 45 | async 快速完成仍给 job 句柄 | `cmd_ingest` async 分支：小批量秒完时也可能只返 job_id，agent 白轮询 | 1 篇小库 `async_mode=true`：若已完成则直接返结果（或 `status` 立即可查到 done） |
+| 46 | `~` 不展开 / zotero 回填 / 姓氏子串 | `expanduser` 缺失（`kb_root`、`zotero_db`）；`cmd_zotero` 不回填标题/作者；citation 姓氏用子串匹配（`Wang` 命中 `WangX`） | `kb_root="~/x"` 落到家目录；zotero 迁移后 `docs.title` 非空；姓氏匹配改词边界 |
+| 53 | 引擎挂死无看门狗 | `serve` 循环无心跳/超时；解析大 PDF 时整进程无响应 | 注入死循环插件后，宿主侧应能超时并给出可读错误 |
+| 56 | 文档数取 `dbs[0]` | `mcp-server/server.py` `_local_doc_count` 取第一个 db；多库/多 root 时统计错 | 两个 kb_root 各入库 1/2 篇，两次 `kb_stats` 的 docs 应分别 1、2 |
+| 58 | `mcp1/` vendor 只在 Codex 安装器 | `agents/install.mjs`（npm 路径）不判断宿主 python 的 mcp 主版本；宿主是 mcp 2.x 时插件 `ModuleNotFoundError` | 在只有 mcp 2.x 的 python 下跑 `node agents/install.mjs --agent codex`，装完能起 server |
+| 61 | `-Doctor` 读仓库文件而非宿主缓存 | `scripts/install-codex.ps1 -Doctor` 只查物化源；宿主实际加载的是 `~/.codex/plugins/cache/...`，改了源不刷新时误判 | 改源文件但不刷新缓存，`-Doctor` 应报「宿主缓存过期」 |
+| 63/64 | 版本字段三处漂移 | `package.json` / `plugin/kbrag.plugin.json` / 引擎 `VERSION` 各写一份，靠人同步 | 一条脚本比对三处并进测试 |
+| 66 | 卸载不 prune 宿主缓存 | `-Uninstall` 不删 `~/.codex/plugins/cache/dsh-kb-rag`、`%LOCALAPPDATA%\kb-rag\agents` | 卸载后两目录应不存在（或明确保留并打印） |
+| 67 | `install.cmd` 吞退出码 | `install.cmd` 末尾无 `exit /b %ERRORLEVEL%`，失败也返回 0 | 故意让 PS 脚本失败，`cmd /c install.cmd & echo %ERRORLEVEL%` 应非 0 |
+| 68 | 冒烟退出码语义 | `scripts/mcp_smoke.py` 的 `--expect`/`--require` 混用；exit 3 未定义 | 缺必需工具 → 非 0；仅能力隔离 → 0 且打印隔离说明 |
+
+### 0z.3.3 待做：批 3 尾巴（2 项）
+
+| # | 问题 | 现状 | 验收方法 |
+|---|---|---|---|
+| 35 | 无命中理由三档口径 | `plugin/host.js` 的 no-hit 文案把 `relevance_rule=missing>=1` 说成「精排分不够」；三档（missing / 地板 / 空库）没分开 | 三种构造各跑一次，文案应分别指向「库里没有这个词」「有但都不够相关」「库是空的」 |
+| 11 | `/kb format` 动态半边未实现 | 工具描述仍承诺 `/kb format <模板>`，`plugin/host.js` 没有该命令分支 | 二选一：实现命令（写 state 的 `format` 并传给引擎 `answer.template`）或从动态半边描述里删掉承诺 |
+
+### 0z.3.4 批 5 已关闭项（2026-12-04，供查重）
+
+| # | 处置 | 验收证据 |
+|---|---|---|
+| 40 | **复核为已满足**（不改代码）| `main()` 的 usage 字符串已含 `answer` 与 `models_download`；dispatch 表同样齐全 |
+| 44 | 新增 `KB_ENGINE_TIMEOUT`（默认 1200s）| 假引擎 sleep 5s + 1s 超时 → `在 1s 内没有响应（KB_ENGINE_TIMEOUT）；已重启引擎子进程`，耗时 1.0s |
+| 56 | 优先 `kb.sqlite`/最新 mtime，facts 加 `primary_db` | 临时库 `aaa.sqlite`(7)+`kb.sqlite`(3) → `doc_count=3, primary_db=kb.sqlite`（旧报 7）|
+| 63/64 | 四处清单 + `server.py` 常量兜底的版本一致性测试 | `s_static` 新增 2 断言；当前四处均为 `1.7.0` |
+| 66 | `-Uninstall` 额外删 `~/.codex/plugins/cache/dsh-kb-rag` | PS 解析 0 error；删除仅限自己的插件目录 |
+| 67 | `install.cmd` 透传 `%ERRORLEVEL%` | `endlocal & exit /b %RC%`（`install-codex.cmd` 本来已正确）|
+| 68 | **复核为已满足**（不改代码）| `mcp_smoke.py` 只有 0/1：`problems` 空 → 0；审计描述的 exit 3 不存在 |
+
+### 0z.3.5 待做：慢用例基线（独立一件事）
+
+| 套件 | 现象 | 为什么现在红 | 收敛方式 |
+|---|---|---|---|
+| `s_refs_real` | 引用区条目数 4077，基线写 16929；解析失败 207，基线写 0 | 基线是 1.6.x 的旧产物；1.7.0 改了 References 终止判定（窄白名单） | 用当前代码重录 `tests/baselines/refs_health.json`，并把「解析失败 207」如实写进基线（或先修文档） |
+| `s_cites_real` | 同上（同一批文档、同一批解析失败） | 同上 | 重录 `tests/baselines/cites.json` |
+| 文档 89/155 无可检索块 | `refs_real` 报告里 89 篇零块 | 基线文档集混入非论文 PDF（封面/扫描件），解析器不产块 | 在基线里标注这些文档为 known-empty，或换夹具 |
+
+> 这三条**与审计无关**，是 1.7.0 发布时就存在的旧债；单独重录即可，不与代码修复混提。
+
+---
+
+## 0a. 上一轮待办（内部批次 1.8.0，已随 1.7.0 发布）
+
+| # | 问题 | 现状 / 影响 | 候选方案 | 验收 |
+|---|---|---|---|---|
+| 1 | 首次准备层只在 npm 半边（`npm-package/lib/`） | DSH 桌面端/插件市场走 npm 包，功能完整；`plugin/host.js`（旧 `cordis_define` 动态形态）只有提示镜像，没有 `models`/`models_download`、没有后台任务进度 | 二选一：把 host 半边从 `npm-package/lib/index.js` 生成，或正式 deprecated 动态形态（与 §0 第 4 条同一件事，一并处置） | 仓库内只有一个 host 实现，或文档明确动态形态不再支持 |
+| 2 | 客户端卡片拿不到实时百分比 | ✅ **已解决（1.7.0）**：两半宿主都在调引擎前起会话层进度任务（`ctx.jobs`），引擎写 `live_progress_path`（同步/异步都写）；客户端半边用 `ctx.get('jobs')` 惰性探测 + 插槽 `hooks.jobs` 订阅 `rows[sessionId]`，卡片画确定进度条（百分比/已处理总数/速率/ETA/当前文件），任务结束时按 `progress_job` 显示终态统计。无 jobs / 无 fs 时退回「已等待 Ns」，不伪造百分比。覆盖：`s_progress_job.mjs`（22 条）+ `s_client_half.mjs`（8 条）+ `s_functional.py`（4 条）。 | —— | 卡片进度条随入库推进，且不消耗模型 token |
+
+## 0. 1.6.8 处置记录（发布前复检留下的）
+
+1.6.8 的范围是安装修复、HTML 答案页与可见性，下面这些**明确不在本版修**。
+
+| # | 问题 | 现状 / 影响 | 1.6.9 候选方案 | 验收 |
+|---|---|---|---|---|
+| 1 | 同一论文的多个 PDF 副本重复入库 | 去重只看 sha256；248 篇的实测库里有 35 组同 DOI、47 份多余副本，检索层只折叠一部分 | 入库时按 DOI + 规范化标题聚类，保留最早一份，其余标 `duplicate_of`；`kb_dedup` 支持按 DOI 清 | 同 DOI 多副本入库后 `docs` 只增 1；检索结果不重复占 top-K |
+| 2 | Nature 式无标题正文整篇误标 Front matter | 纯正则标题识别；248 篇里 56 篇 Front matter ≥60%，127 篇没有 Body/Intro/Results/Methods | 版式级标题识别（PyMuPDF span 字号/加粗相对中位数）、摘要按位置定位、无命中默认 Body；升 `PARSER_REV` 后全库重灌 | 抽 20 篇 Nature/Nature Materials，Front matter 占比 <40%；整篇可检索率 100% |
+| 3 | 出版社自动下载被登录页拦截 | `kb_fetch` 实测 13 次成功 8 次，失败集中在 Springer Nature 系 | 先找 PMC/arXiv/机构仓储开放版；支持用户配置机构代理（只做正常抓取）；失败文案给手动路径；按域名记成功率 | 3 个已知被拦 DOI 不返回假成功；错误里有开放版链接或手动步骤 |
+| 4 | 动态插件 `plugin/host.js` 停在 1.6.7 | npm 包是主路径；`plugin/` 是旧的 `cordis_define` 形态，没有 1.6.8 的探针、卡片与答案页 | 二选一：把 host 半从 `npm-package/lib/index.js` 同步生成，或在 1.6.9 标记 deprecated 并从 README/QUICKSTART 移除 | 仓库内只有一个 host 实现；或文档明确不再支持动态形态 |
+| 5 | 报告引用可能“转述链错配” | 78 分钟实测里出现 1 次：编号对得上，但结论挂到了相邻文献 | 把“抽 3 条引用核对标题 + 年份 + DOI”写进报告验收项（流程，不是代码） | 报告模板带核对清单；抽查 3 条全部对上原文 |
+| 6 | `/kb doctor`、i18n、答案页 compact/long/print 三档 | 1.6.8 范围表里列过，未实现 | 体检命令优先（模型缓存、维度、stale、版本 skew 各给修复命令）；i18n 次之 | `/kb doctor` 在空库/正常库/维度不匹配三种状态都给出可执行建议 |
+
+---
+
+## 0b. 1.6.7 处置记录（两条第三方 issue + 本轮审计）
 
 ### 0.1 两个 issue 的处置
 
@@ -59,7 +185,14 @@
 - 无标题回退分块（`fallback_chunks`）各块页码取首段页，`page_end` 偏低；超长块被 `split_long` 切开后各片沿用整段范围。
 - 已在 `docs/DESIGN.md`（分块锚点条目）与 `docs/OUTPUT-FORMAT.md`（页码降级表）声明为近似。
 
-### 2.3 引擎进程退出行为未验证（低，待验证）
+### 2.3 引擎进程退出行为未验证（低，**有真机证据了**）
+
+> **2026-11-17 真机观测**（从已安装插件起 MCP stdio，调完 `kb_stats` / `kb_search` 后关闭 stdin）：
+> 响应全部正常返回，退出时 python stderr 出现
+> `RuntimeError: Event loop is closed`，栈在 `asyncio\base_subprocess.py` 的 `__del__` → `close()` →
+> `proactor_events.py`。即**收尾阶段**（事件循环已关，子进程传输对象才被 GC）的清理告警，
+> 不影响本次调用的结果，但说明退出路径确实没有显式收尾 —— 与本节"代码里没有任何退出处理"一致。
+> 是否需要修：给 `EngineClient` 加 `close()`/`atexit` 主动结束子进程即可消掉告警，仍属可选。
 
 - 1.6.1 时期观测到"加载过嵌入模型的一次性引擎进程退出挂起（2 例，>10min）"；当前代码内**没有**任何退出处理（无 `atexit`、无 `os._exit`、无显式线程收尾）。
 - **需要**：在允许起进程的环境跑 `python kb_engine.py run_job <job.json>`，观察退出码、耗时与是否有残留进程；确认后再决定是否加显式清理或强制退出。
@@ -111,6 +244,7 @@
   - README（`README.md` 英文、`README_CN.md`、`npm-package/README.md` 的 Query guidance，`mcp-server/README.md` 的已知限制）：同一句提醒（顺手修掉 `README_CN.md` "由此有三条实用规则"与 4 条列表不符的笔误）
   - `docs/DESIGN.md`：§4 元数据抽取列一条"`journal` 不由本通道填充"，§5 加"预过滤字段"条目
   - 仍未做：③ Crossref 按 DOI 反查真正的期刊名（与 §2.6 合并，需联网 + 缓存），以及 `related` 的"同期刊"打分信号对非 Zotero 库仍恒为空转
+- **⑤ 已实现（引擎 3.7.1，1.7.0 待发布）**：① + ③ 都落地。离线侧 `extract_meta()` 新增三条高置信线索（XMP `prism:publicationName`、`/Subject` 的「刊名, doi:…」前缀、首页/文档头的「刊名 卷, 页 (年). DOI」引证行，`_journal_from_meta` / `_journal_from_text`，过 `_journal_sane` 闸门）；在线侧新增引擎命令 `meta_fix`（Crossref 按 DOI 反查，**只填空字段**、离线/失败记 `skipped` 不报错、支持 `dry_run`，顺带清响应缓存）。实测 6 篇：离线命中 3 篇（`Carbon` / `Example Journal A` / `Example Journal B`），`meta_fix` 6.0 s 把 6 篇全部补齐（`Example Journal C` ×2、`Example Journal D` 来自 Crossref）。`filters.journal` 与`related` 的"同期刊"信号对 kb_ingest 建的库不再恒空转。
 
 ### 2.9 大规模写入的性能与内存（低，运维提示）
 
@@ -177,7 +311,9 @@
 
 
 
-### 2.12 相关性判定：库外问题仍会被当成库内证据（已定位、未修复，**发布后第一优先**）
+### 2.12 相关性判定：库外问题仍会被当成库内证据（**已在 1.7.0 修复**，本节保留诊断过程）
+
+> **落地结果（1.7.0）**：改判据而非调阈值——`missing >= 1` 与「精排前 5 名里过地板 0.10 的块数 < 2」两闸门，58 条标定下库外漏出 **11/30 → 1/30**、库内降级 **0/20**（唯一漏出的 `calibrate a pH meter` 是库里真有内容的固有难例）。实现见 `kb_engine.py` 中 `KB_MIN_RERANK` 上方注释、`KB_RELEVANCE_MIN_CHUNKS`、`KB_RELEVANCE_RULE`；标定脚本仍不入库。下面保留当时的诊断，供回归时对照。
 
 1.6.7 的相关性地板（`KB_MIN_RERANK=0.10` / `KB_MIN_RERANK_WEAK=0.35`）只拦得住"完全无关"。在 316 篇真实库上
 用 58 条查询标定（库内 20 / 库外 30 / 泛词 8）：
@@ -211,6 +347,8 @@
 在这 58 条上做到**库外漏出 0/30、库内降级 1/20**（现状 11/30 与 2/20）。两个信号的失败集几乎不相交：行为信号漏掉的那条
 （`best_doc=0.841`）精排分只有 0.036，现状规则本来就能否掉它 —— 取 AND 互补。
 
+**1.7.0 已落地两条闸门**（`missing` 与「过地板块数 < 2」）；`best_doc` 经 8 类改进后仍分不开，保持只暴露、不参与判定。
+
 **未做 / 风险**：信号要在引擎内用**引擎自己的分词与 df** 重算（离线标定用的是独立分词，数字会漂）；`best_doc` 只回答
 "库里有这个话题吗"，回答不了"库里有答案吗"（`how do I calibrate a pH meter?` 的 `calibrate`+`meter` 真同现于一篇，`best_doc=1.0`）；
 样本量 20/30 不足以钉死 0.85，上沿余量只有 0.02（库内最低 0.825 vs 库外最高 0.841），需要补"同域库外"（新题/相邻题）样本。
@@ -222,6 +360,19 @@
 
 **标定脚本**（只读、可复用，**不入库**——查询集含用户真实库主题）：工作区 `_calib_probe2.py`（50 条四组查询）、
 `_behavior_calib2.py`（`missing` / `best_doc`）、`_cmp_retrieval.py`（双引擎同库对比）、`_rebuild_compare.py`（副本重灌对比）。
+
+### 2.13 `kb_verify` 对中文 claim 的 `matched` 过于乐观（低，设计上的已知边界）
+
+**真机复现（2026-11-17）**：claim 写「石墨烯在 900 °C 开始成核」，库里那句是
+`… starting from the soaking temperature (1050°C …) down to 900°C` —— 数字对得上，语境（"成核"）完全不在这句里，
+verdict 仍是 `matched`。工具自己在渲染里补了一行 caveat（`数字在库内，但原句里没有 claim 的语境词（中文 claim + 英文库时恒为此）`），
+所以不至于误导，但 agent 若只看 verdict 字段就会当成"这句被支持"。
+
+- **根因**：`matched` 的判据是「同单位数值命中 + 无推断措辞」，**没有要求 claim 的语境词出现在同一句**；中文 claim 在英文库里
+  语境词天然对不上，等于恒为 `matched`。
+- **候选修法**：claim 与命中句做一次轻量的实词交集（跨语言时退化为「数字 + 单位 + 邻近句含推断语」三条件），交集为空就降级成
+  `matched_no_context`（新档）或直接 `weak`，并在 `verdict` 里如实写。属**破坏性**字段变更，需要同步 4 处渲染与 guidance。
+- **倾向**：先不动（现有 caveat 已写清），等有中文库或中英混库的实测样本再定阈值。
 
 ### 2.7 检索语言归一化的归属（待定）
 
@@ -252,6 +403,25 @@
 | **自动转后台（1.6.6）** | 待处理数 > `KB_ASYNC_THRESHOLD` 时返回 `background=true` + `job_id`，`status` 轮询到 `done` 且 totals 正确；低于阈值仍同步返回 |
 
 跑之前先确认：`kb_engine.py` 与 `npm-package/kb_engine.py` **逐字节一致**（`sha256`），两份都要能 `py_compile` 通过。
+
+### 3.1 仓库自带的测试框架（`tests/`）
+
+上面那张表是历史基线；仓库内现在有可反复跑的框架，`tests/README.md` 是权威说明。实测（1.7.0，本机）：
+
+```bash
+python tests/run.py                 # 快测：16 套 / 503 条断言 / 约 58 s
+python tests/run.py --only static   # 清单、双引擎同哈希、提示镜像、隐私扫描（约 0.6 s）
+python tests/run.py --only mcp      # MCP 交付面（离线；见下面的 mcp<2）
+python tests/run.py --all           # 含 slow（数据驱动 + 联网下载），要真实库
+```
+
+两个环境坑（都会让结果"看起来正常"）：
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `mcp` / `render` 两套 SKIP，理由写"装的是 mcp 2.x" | `server.py` 按 MCP 1.x 的 `FastMCP` 写；2.x 改名 `MCPServer` | 用一份 1.x 覆盖在 `PYTHONPATH` 上，不动系统环境：`pip install --target .venv/mcp1 'mcp<2'`，再 `PYTHONPATH=<abs>/.venv/mcp1 python tests/run.py --only mcp`。实测 2 套 / 79 条断言全通过 |
+| `--only mcp` 报"基线 11 个工具"失败 | 新 venv 里缺 `faiss` / `sentence-transformers`，`availability.py` 会把对应工具**硬隔离**（设计行为），于是只注册 9 个 | 用装齐依赖的解释器跑（本机 Anaconda），而不是只装 `mcp` 的干净 venv |
+| 前置检查报"提示镜像漂移"（fatal） | 2026-11-17 之前的老脚本在 `core.autocrlf=true` 的检出上**必然误报**（比对没归一化行尾） | 已修；若在旧分支遇到，直接 `node tools/sync-host-guidance.mjs --check` 确认，别急着重新生成 |
 
 ---
 
@@ -289,7 +459,10 @@
 
 ### 5.2 显示入库进度
 
-**现状**：DSH 侧 `kb_ingest` 是**同步**调用（`plugin/host.js` 给 30 分钟时限），**过程中没有任何进度输出**，只有最后一次结果。引擎内部其实已经有进度机制——`<kb_root>/.kb-jobs/<job_id>.progress.json`，原子写 `{processed, errors, chunks}`——但只有 MCP 侧用得上（`kb_status` 轮询）；**DSH 的 9 个工具里没有 `kb_status`**，所以这条能力在 DSH 侧等于不可见。
+> **已解决（1.6.6 / 1.7.0）**：1.6.6 补了 `kb_status` + 超阈值自动转后台；1.7.0 把进度搬进**对话里的工具卡片**
+> （会话层任务 + 客户端订阅），同步入库也有百分比。本节保留为当时的现状记录。
+
+**当时现状**：DSH 侧 `kb_ingest` 是**同步**调用（`plugin/host.js` 给 30 分钟时限），**过程中没有任何进度输出**，只有最后一次结果。引擎内部其实已经有进度机制——`<kb_root>/.kb-jobs/<job_id>.progress.json`，原子写 `{processed, errors, chunks}`——但只有 MCP 侧用得上（`kb_status` 轮询）；当时 DSH 的 9 个工具里没有 `kb_status`，所以这条能力在 DSH 侧等于不可见。
 
 **候选方案（按成本从低到高）**：
 
@@ -320,10 +493,9 @@
 
 **仍开放的（下一轮候选）**：
 
-1. **§5.2 方案 A**（把进度作为工具调用的**中间更新**流式输出）：需先确认 DSH 工具是否支持多次/流式输出；不支持则方案 B 已是上限。
-2. **§5.2 方案 C**（`plugin/client.js` 卡片进度条）：需确认卡片是否有更新/订阅机制。
+1. **§5.2 方案 A**（把进度作为工具调用的**中间更新**流式输出）：DSH 工具本身不支持多次输出；1.7.0 改走
+   会话层任务（`ctx.jobs`）+ 客户端卡片订阅，等价目标已达成（进度实时、不进模型上下文）。
+2. ~~**§5.2 方案 C**（`plugin/client.js` 卡片进度条）~~：**已落地（1.7.0）**，两半同一实现，见 CHANGELOG。
 3. **§2.6 的 C 类 DOI**（约 34 篇的 DOI 只出现在首页之外的正文里）：仍需页眉/页脚带 + 与标题/期刊/XMP 的交叉校验，不能直接全篇搜索（会挂上参考文献里别人的 DOI）。
 4. **§2.1 后台任务的自动失败终态**：仍未做（当前只有 1h stale 提示兜底）。
 5. **§2.3 引擎退出行为验证**、**§2.4 `run_job` 白名单确认**、**§2.5 未审计区域**：状态不变。
-
-

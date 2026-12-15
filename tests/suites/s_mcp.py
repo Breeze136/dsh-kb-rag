@@ -63,6 +63,16 @@ def run(ctx):
         import mcp  # noqa: F401
     except ImportError:
         ctx.skip("没装 mcp SDK（pip install mcp）")
+    # mcp 2.x 把 FastMCP 改名为 MCPServer，server.py 按 1.x 的 API 编写；
+    # requirements.txt 已钉 mcp<2，环境里装成 2.x 时跳过而不是误报产品失败。
+    try:
+        from importlib.metadata import version as _dist_version
+        _mcp_major = int(_dist_version("mcp").split(".")[0])
+    except Exception:                                            # noqa: BLE001
+        _mcp_major = 1
+    if _mcp_major >= 2:
+        ctx.skip("当前环境是 mcp 2.x（FastMCP → MCPServer）；server.py 按 1.x 编写，"
+                 "requirements.txt 钉的是 mcp<2。pip install 'mcp<2' 后重跑")
 
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -70,7 +80,7 @@ def run(ctx):
     stderr_log = buf.getvalue()
 
     # ── ① 基线：默认环境全部启用 ────────────────────────────────────────
-    ctx.check("基线：10 个工具全部启用", len(server.ENABLED_TOOLS) == 10, len(server.ENABLED_TOOLS))
+    ctx.check("基线：14 个工具全部启用", len(server.ENABLED_TOOLS) == 14, len(server.ENABLED_TOOLS))
     ctx.check("基线：隔离数为 0", len(server.QUARANTINED_TOOLS) == 0, sorted(server.QUARANTINED_TOOLS))
     ctx.check("诊断工具 kb_mcp_status 永远启用（隔离结果唯一出口）",
               "kb_mcp_status" in server.ENABLED_TOOLS)
@@ -92,6 +102,26 @@ def run(ctx):
                                               "chunks": 42, "vectors": 42}, "ms": 1234, "files": []}})
     ctx.check("render_fetch 渲染出「下载后已入库」", "下载后已入库" in out)
     ctx.check("render_fetch 带出新增计数", "新增 1" in out)
+
+    # ── ③b 浏览器通道起不来：首屏必须给「不是让你去点窗口」+ 可执行提示 ──
+    # 2026-12-10 修：旧版把这句话塞在 note 末尾，用户在 403 一堆里根本看不见。
+    out_warn = render_fetch({
+        "ok": True, "downloaded": 0, "total": 2, "target": "D:/x",
+        "files": [{"id": "10.5555/12345678", "status": "failed",
+                   "error": "403 订阅墙"}],
+        "note": "网络环境：受限网络。",
+        "browser_channel": {"state": "not_started", "reason": "PATH 里找不到 node",
+                            "hint": "装 Node 或把它加进 PATH；也可手动下载 PDF 后 kb_ingest 入库",
+                            "user_action_required": True}})
+    ctx.check("通道未启动 → render_fetch 首屏有 ⚠ + 原因",
+              out_warn.splitlines()[0].startswith("⚠") and "node" in out_warn.splitlines()[0],
+              out_warn.splitlines()[:2])
+    ctx.check("通道未启动 → 给出可执行提示（kb_ingest / PATH）",
+              "kb_ingest" in out_warn and "PATH" in out_warn)
+    out_ok = render_fetch({"ok": True, "downloaded": 1, "total": 1,
+                           "files": [{"id": "x", "status": "downloaded", "path": "a.pdf"}],
+                           "browser_channel": {"state": "ok", "user_action_required": False}})
+    ctx.check("通道正常 → 不打 ⚠（不制造假警报）", "⚠" not in out_ok)
 
     # ── ④ 引擎启动即死时必须带出 stderr 尾部（曾把 stderr 丢进 DEVNULL） ──
     from engine_client import EngineClient
@@ -139,11 +169,11 @@ def run(ctx):
 
     # ── ⑦ 隔离必须体现在**真实注册结果**上（子进程真 import） ────────────
     base, _ = _register_in_subprocess(ctx, {})
-    ctx.check("无环境变量时真注册 10 个", base is not None and len(base) == 10, base)
+    ctx.check("无环境变量时真注册 14 个", base is not None and len(base) == 14, base)
 
     ex, _ = _register_in_subprocess(ctx, {"KB_MCP_EXCLUDE": "kb_zotero,kb_fetch"})
-    ctx.check("KB_MCP_EXCLUDE=kb_zotero,kb_fetch → 真注册 8 个",
-              ex is not None and len(ex) == 8, ex)
+    ctx.check("KB_MCP_EXCLUDE=kb_zotero,kb_fetch → 真注册 12 个",
+              ex is not None and len(ex) == 12, ex)
     ctx.check("被排除的工具确实不在注册结果里",
               ex is not None and "kb_zotero" not in ex and "kb_fetch" not in ex, ex)
 
@@ -153,5 +183,5 @@ def run(ctx):
 
     noprobe, _ = _register_in_subprocess(
         ctx, {"KB_MCP_NO_PROBE": "1", "KB_RAG_OFFLINE": "1"})
-    ctx.check("KB_MCP_NO_PROBE=1 → 跳过能力探测，仍注册 10 个",
-              noprobe is not None and len(noprobe) == 10, noprobe)
+    ctx.check("KB_MCP_NO_PROBE=1 → 跳过能力探测，仍注册 14 个",
+              noprobe is not None and len(noprobe) == 14, noprobe)

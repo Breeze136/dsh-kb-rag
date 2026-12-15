@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-14",
+  "adapters": [
+    {
+      "id": "codex",
+      "displayName": "Codex",
+      "status": "verified",
+      "dir": "codex",
+      "verifiedWith": "codex-cli 0.160.1",
+      "verifiedOn": "2026-11-10",
+      "since": "1.7.0",
+      "capabilities": [
+        "terminal",
+        "mcp-app"
+      ],
+      "install": "npx dsh-kb-rag install --agent codex",
+      "notes": "插件形态：.codex-plugin/plugin.json + .mcp.json + skills/kb-rag，市场名 dsh-kb-rag，插件 id kb-rag@dsh-kb-rag（随 1.7.0 发布）"
+    },
+    {
+      "id": "claude-code",
+      "displayName": "Claude Code",
+      "status": "verified",
+      "dir": "claude-code",
+      "capabilities": [
+        "terminal"
+      ],
+      "install": "npx dsh-kb-rag install --agent claude-code",
+      "notes": "真机验证：claude plugin marketplace add / plugin install / plugin list（√ enabled）/ mcp list（plugin:kb-rag:kb-rag √ Connected）/ --doctor 全绿。形态：.claude-plugin/{marketplace,plugin}.json + .mcp.json（用 ${CLAUDE_PLUGIN_ROOT}）+ skills/ + commands/kb.md；界面面只有 terminal（无插件 UI 元数据），多一个 /kb 斜杠命令。改了模板要 --force 重装（宿主按版本号缓存插件）。",
+      "since": "1.7.0",
+      "verifiedWith": "Claude Code 2.1.289",
+      "verifiedOn": "2026-11-11"
+    }
+  ]
+}

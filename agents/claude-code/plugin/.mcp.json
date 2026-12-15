@@ -1,0 +1,16 @@
+{
+  "//": "Claude Code 版本：插件运行时不在工作目录里，实测 cwd:\".\" 不会把进程切到插件根，相对路径 args 会直接 CONNECTION_CLOSED。所以用 Claude Code 的 ${CLAUDE_PLUGIN_ROOT} 变量（宿主启动 MCP 前替换成插件根），args 与 cwd 都基于它；Codex 版本用相对路径（Codex 的 cwd:\".\" 解析到插件缓存目录，已实测）。",
+  "mcpServers": {
+    "kb-rag": {
+      "command": "{{PYTHON}}",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/server.py"],
+      "cwd": "${CLAUDE_PLUGIN_ROOT}",
+      "env": {
+        "KB_MCP_FORMAT": "{{FORMAT}}",
+        "KB_RAG_ROOT": "{{KB_ROOT}}"
+      },
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 3600
+    }
+  }
+}

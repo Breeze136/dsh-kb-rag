@@ -12,6 +12,7 @@
 import { writeFileSync, mkdirSync, existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { FetchPacer } from "./fetch_policy.mjs";
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
 
@@ -34,6 +35,8 @@ for (let i = 0; i < args.length; i++) {
   dois.push(args[i]);
 }
 mkdirSync(outDir, { recursive: true });
+// 下载策略器：严格限速 + 随机抖动（跨进程状态，见 fetch_policy.mjs）
+const PACER = new FetchPacer(undefined, { log: process.env.KB_FETCH_DEBUG ? (...a) => console.error("[policy]", ...a) : undefined });
 
 const norm = (d) => d.replace(/^https?:\/\/(dx\.)?doi\.org\//i, "").replace(/^https?:\/\/arxiv\.org\/abs\//i, "").replace(/^arXiv[:/]/i, "").replace(/[,.;]+$/, "").trim();
 
@@ -50,6 +53,54 @@ async function requestOnce(url, headers) {
   return await fetch(url, { headers, redirect: "manual" });
 }
 
+// 起始 cookie：复用**浏览器会话**（KB_FETCH_COOKIE / KB_FETCH_COOKIE_FILE）
+// Cloudflare / Akamai 这类反爬是会话级的：脚本没 cf_clearance 就永远过不去，
+// 而浏览器里点过一次就有了。把浏览器导出的 Cookie 喂进来，就能用同一个会话下载。
+// 支持：① 原始头 `a=b; c=d`（KB_FETCH_COOKIE）
+//       ② Netscape cookies.txt（浏览器插件/curl 导出，制表符分隔，第 6/7 列是 name/value）
+//       ③ JSON 数组 [{name, value, domain?}]（Cookie-Editor 等导出）
+function seedCookies() {
+  const out = [];
+  const push = (name, value) => {
+    if (!name || value === undefined || value === null) return;
+    const kv = String(name).trim() + "=" + String(value).trim();
+    if (!out.includes(kv)) out.push(kv);
+  };
+  const raw = process.env.KB_FETCH_COOKIE || "";
+  if (raw.trim()) {
+    for (const part of raw.split(";")) {
+      const p = part.trim();
+      const i = p.indexOf("=");
+      if (i > 0) push(p.slice(0, i), p.slice(i + 1));
+    }
+  }
+  const file = process.env.KB_FETCH_COOKIE_FILE || "";
+  if (file && existsSync(file)) {
+    try {
+      const txt = readFileSync(file, "utf8");
+      const t = txt.trim();
+      if (t.startsWith("[") || t.startsWith("{")) {
+        const data = JSON.parse(t);
+        const list = Array.isArray(data) ? data : (data.cookies || []);
+        for (const c of list) if (c && c.name !== undefined) push(c.name, c.value);
+      } else {
+        for (const line of txt.split(/\r?\n/)) {
+          if (!line || line.startsWith("#")) continue;
+          const p = line.split("\t");
+          if (p.length >= 7) push(p[5], p[6]);
+        }
+      }
+      console.error(`[doi_pdf] 已从 ${file} 载入 ${out.length} 条 cookie`);
+    } catch (e) {
+      console.error(`[doi_pdf] cookie 文件读取失败: ${e.message}`);
+    }
+  } else if (out.length) {
+    console.error(`[doi_pdf] 已从 KB_FETCH_COOKIE 载入 ${out.length} 条 cookie`);
+  }
+  return out;
+}
+const SEED_COOKIES = seedCookies();
+
 function applyCookies(jar, res) {
   for (const c of cookiesFrom(res)) {
     const name = c.split("=")[0];
@@ -59,7 +110,7 @@ function applyCookies(jar, res) {
   return jar;
 }
 
-async function get(url, jar = []) {
+async function get(url, jar = SEED_COOKIES) {
   let current = url;
   for (let i = 0; i < 10; i++) {
     const headers = { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,*/*" };
@@ -75,12 +126,14 @@ async function get(url, jar = []) {
   throw new Error("too many redirects at " + url);
 }
 
-async function getBuf(url, jar = [], acceptPdf = true, depth = 0) {
+async function getBuf(url, jar = SEED_COOKIES, acceptPdf = true, depth = 0, referer = null) {
   let current = url;
   let r;
   for (let i = 0; i < 10; i++) {
     const headers = { "User-Agent": UA };
+    if (referer) headers.Referer = referer;   // 部分出版商校验来源页
     if (jar.length) headers.Cookie = jar.join("; ");
+    if (process.env.KB_FETCH_DEBUG) console.error(`[doi_pdf] GET ${current} cookies=${jar.length} referer=${referer ? "yes" : "no"}`);
     r = await requestOnce(current, headers);
     jar = applyCookies(jar, r);
     if (r.status >= 300 && r.status < 400 && r.headers.get("location")) {
@@ -90,17 +143,17 @@ async function getBuf(url, jar = [], acceptPdf = true, depth = 0) {
     break;
   }
   const ct = (r.headers.get("content-type") || "").toLowerCase();
-  const buf = Buffer.from(await r.arrayBuffer());
+  const buf = await PACER.readBody(r, current);
   const isPdf = ct.includes("pdf") || (buf.length > 4 && buf.slice(0, 4).toString() === "%PDF");
   if (!isPdf && ct.includes("html")) {
     const head = buf.slice(0, 4096).toString("utf8");
     // Cloudflare JS 挑战:真实浏览器才能过,脚本无解,给出明确原因
     if (head.includes("Just a moment") || head.includes("cf-browser-verification") || head.includes("__cf_chl")) {
-      return { ok: false, reason: "Cloudflare JS 挑战(需真实浏览器执行 JS)", url };
+      return { ok: false, reason: "Cloudflare JS 挑战(需真实浏览器执行 JS)" + cookieHint(), url };
     }
     // Akamai Bot Manager:bm-verify 令牌跟随后仍 403 Access Denied(需 JS 算 _abck cookie)
     if (head.includes("Access Denied") || head.includes("akamai")) {
-      return { ok: false, reason: "Akamai 反爬(Access Denied,需真实浏览器)", url };
+      return { ok: false, reason: "Akamai 反爬(Access Denied,需真实浏览器)" + cookieHint(), url };
     }
     // MDPI BlockMetrics:meta-refresh 给 bm-verify token,带 cookie 再跟一次即得真 PDF
     const m = head.match(/<meta[^>]+http-equiv=["']refresh["'][^>]+content=["']\d+;\s*URL=['"]([^'"]+)["']/i);
@@ -115,6 +168,12 @@ async function getBuf(url, jar = [], acceptPdf = true, depth = 0) {
   return { ok: true, buf, ct, isPdf };
 }
 
+/** 反爬失败时的排查提示：本机带 cookie 就能过 → 告诉用户怎么把浏览器会话喂进来。 */
+function cookieHint() {
+  if (SEED_COOKIES.length) return "（本次已带 " + SEED_COOKIES.length + " 条 cookie，仍被拦：该站可能需要重新导出会话）";
+  return "（无浏览器 cookie：在该站手动过一次验证/登录后，把浏览器 Cookie 导出到 KB_FETCH_COOKIE_FILE 再试）";
+}
+
 function unescapeHtml(s) {
   return s.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
 }
@@ -122,7 +181,7 @@ function unescapeHtml(s) {
 async function findPdf(doi) {
   const raw = (doi || "").trim();
   const d = norm(raw);
-  const jar = [];
+  const jar = [...SEED_COOKIES];   // 从浏览器会话开始（空则等价于原来的空 jar）
   const tries = [];
 
   // 0) arXiv 直连(原版缺失,补上:裸 ID / arXiv:ID / 10.48550/arXiv.ID / abs URL)
@@ -199,6 +258,14 @@ for (const raw of dois) {
   const d = norm(raw);
   const rec = { doi: d, ok: false, source: null, file: null, title: null, error: null, tried: 0 };
   try {
+    try {
+      await PACER.beforeRequest("https://doi.org/" + encodeURIComponent(d), d);
+    } catch (e) {
+      rec.error = String((e && e.message) || e);
+      results.push(rec);
+      console.log(JSON.stringify(rec));
+      continue;
+    }
     const { jar, tries, landingUrl, landingBlocked } = await findPdf(d);
     // 去重,保留顺序
     const seen = new Set();
@@ -207,7 +274,7 @@ for (const raw of dois) {
     let done = false;
     for (const c of cands) {
       try {
-        const g = await getBuf(c.url, jar);
+        const g = await getBuf(c.url, jar, true, 0, landingUrl);
         if (!g.ok) { rec.lastReason = g.reason; continue; }
         const title = c.title || d;
         const ext = g.isPdf ? ".pdf" : (g.ct.includes("pdf") ? ".pdf" : ".bin");

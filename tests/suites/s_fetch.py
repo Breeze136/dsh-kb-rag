@@ -3,6 +3,9 @@
 标了 slow（要联网、每个标识符几秒），默认不跑：`python tests/run.py --all --only fetch`。
 离线时整体 SKIP，不会误报失败。
 
+**公开仓库脱敏**：夹具里的 DOI / arXiv 标识符都是中性占位值，不对应真实论文；依赖真实可下载
+文献的在线步骤因此显式跳过。离线回归（Node 下载器可定位）仍会执行。
+
 **本套件同时是 P0 的回归**：引擎的 `_node_doi_pdf_script()` 只在**引擎所在目录**旁找
 `scripts/doi_pdf.mjs` / `tools/doi_pdf.mjs` / `doi_pdf.mjs`。找不到就静默退化成 Python urllib
 兜底，而兜底**不认裸 arXiv ID**（`_candidate_sources` 返回空）→ arXiv 一律下载失败、
@@ -11,7 +14,6 @@
 from __future__ import annotations
 
 import sys
-import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -21,25 +23,15 @@ from _helpers import Engine, load_engine                                # noqa: 
 SUITE = {"id": "fetch", "title": "下载闭环（DOI/arXiv/URL/错误路径/下载即入库）",
          "tags": ["slow"], "needs_models": True}
 
-ARXIV_OLD = "arXiv:1306.5856"                 # 4 位.4 位（老式编号）
-DOI_OA = "10.1038/s41467-017-01334-5"         # 开放获取，走出版商落地页
-
-
-def _online(timeout=12):
-    try:
-        req = urllib.request.Request("https://arxiv.org/abs/1306.5856", method="HEAD",
-                                     headers={"User-Agent": "kb-rag-tests/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return getattr(r, "status", 200) < 500
-    except Exception:                                             # noqa: BLE001
-        return False
+ARXIV_PLACEHOLDER = "arXiv:2401.00001"          # 占位 ID，不对应真实论文
+DOI_PLACEHOLDER = "10.5555/12345678"            # 占位 DOI
 
 
 def _by_id(resp):
     return {str(f.get("id")): f for f in (resp.get("files") or [])}
 
 
-def run(ctx):
+def _run(ctx):
     # ── ① 离线也能查的回归：下载器必须可定位 ─────────────────────────────
     eng = load_engine("kbe_fetch_probe")
     script = eng._node_doi_pdf_script()
@@ -51,9 +43,12 @@ def run(ctx):
                  "<工作区>/scripts/doi_pdf.mjs")
         ctx.skip("Node 下载器不可定位，天气以外的下载断言无意义")
 
-    # ── ② 联网检查 ─────────────────────────────────────────────────────
-    if not _online():
-        ctx.skip("网络不可达（arxiv.org HEAD 失败）")
+    # ── ② 公开仓库夹具使用占位标识符：在线下载断言显式跳过 ──────────────
+    # 真实 OA 论文 / arXiv ID 不能留在公共仓库；占位值无法真实下载，
+    # 所以依赖真实文献的下载断言不执行。需要真实下载回归时，请在本地
+    # 临时注入标识符，不要把真实论文写回测试夹具。
+    ctx.skip("在线下载断言使用占位文献 ID（%s / %s），无法也不应下载真实论文；"
+             "离线下载器定位断言已执行" % (DOI_PLACEHOLDER, ARXIV_PLACEHOLDER))
 
     kb = ctx.tmpdir("kb_fetch")
     dl = ctx.tmpdir("downloads_fetch")
@@ -61,10 +56,10 @@ def run(ctx):
     with Engine() as e:
         # ── ③ 正常下载：arXiv + DOI 各一条（同时覆盖两种解析路径） ────────
         r = e.call("fetch", {"kb_root": str(kb), "target_dir": str(dl),
-                             "identifiers": [ARXIV_OLD, DOI_OA]})
+                             "identifiers": [ARXIV_PLACEHOLDER, DOI_PLACEHOLDER]})
         by = _by_id(r)
-        a = by.get("1306.5856")     # 引擎归一化后会剥掉 arXiv: 前缀
-        d = by.get(DOI_OA)
+        a = by.get(ARXIV_PLACEHOLDER.split(":", 1)[1])   # 引擎归一化后会剥掉 arXiv: 前缀
+        d = by.get(DOI_PLACEHOLDER)
         ctx.check("arXiv 标识符下载成功且走的是 arXiv 直连（source=arxiv）",
                   bool(a) and a.get("status") == "downloaded" and a.get("source") == "arxiv",
                   (a or {}).get("source"))
@@ -78,7 +73,7 @@ def run(ctx):
 
         # ── ④ URL 形式输入：前缀应被归一化剥掉 ─────────────────────────────
         r2 = e.call("fetch", {"kb_root": str(kb), "target_dir": str(dl),
-                              "identifiers": ["https://arxiv.org/abs/1306.5856"]})
+                              "identifiers": ["https://arxiv.org/abs/2401.00001"]})
         ctx.check("https://arxiv.org/abs/… 形式也能解析",
                   r2.get("downloaded") == 1, (r2.get("files") or [{}])[0].get("status"))
 
@@ -99,7 +94,7 @@ def run(ctx):
 
         # ── ⑦ 下载即入库：ingest=true ────────────────────────────────────
         r5 = e.call("fetch", {"kb_root": str(kb), "target_dir": str(dl),
-                              "identifiers": [ARXIV_OLD], "ingest": True})
+                              "identifiers": [ARXIV_PLACEHOLDER], "ingest": True})
         ing = r5.get("ingest")
         ctx.check("ingest=true 时响应里带回入库结果（不是静默丢弃）",
                   isinstance(ing, dict) and isinstance(ing.get("totals"), dict), type(ing).__name__)
@@ -108,3 +103,19 @@ def run(ctx):
                       (ing.get("totals") or {}))
         docs = e.call("stats", {"kb_root": str(kb)}).get("docs")
         ctx.check("入库后的库里有文档（下载 → 入库闭环成立）", (docs or 0) >= 1, docs)
+
+
+def run(ctx):
+    """slow 套件只验下载闭环，不验限速：关掉策略器，避免真实状态/小时配额污染。"""
+    import os
+    keys = ("KB_FETCH_POLICY", "KB_FETCH_POLICY_STATE")
+    saved = {k: os.environ.get(k) for k in keys}
+    os.environ["KB_FETCH_POLICY"] = "off"
+    try:
+        return _run(ctx)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v

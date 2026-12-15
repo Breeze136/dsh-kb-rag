@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "kb-rag": {
+      "command": "{{PYTHON}}",
+      "args": ["mcp/server.py"],
+      "cwd": ".",
+      "env": {
+        "KB_MCP_FORMAT": "{{FORMAT}}",
+        "KB_RAG_ROOT": "{{KB_ROOT}}"
+      },
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 3600
+    }
+  }
+}

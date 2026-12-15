@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import sys
+import json
 import time
 from pathlib import Path
 
@@ -145,6 +146,46 @@ def run(ctx):
                   "%s → %s" % (n_before, n_after))
         ctx.check("第二个库自己确实有文档",
                   (e.call("stats", {"kb_root": str(kb2)}).get("docs") or 0) >= 1)
+
+        # ── ⑨ 实时进度文件（1.8.1）：宿主指定的 live_progress_path，同步与异步两条路径都写 ──
+        # 宿主（DSH 插件）靠它把「已处理/总数」画成卡片进度条；同步入库（篇数 ≤ 阈值）
+        # 以前什么都不写，卡片只能转圈。
+        live_sync = ctx.tmpdir("prog_live_sync") / "live.progress.json"
+        e.call("ingest", {"kb_root": str(kb), "paths": [str(src)], "live_progress_path": str(live_sync)})
+        ctx.check("live_progress_path：同步入库也写了进度文件", live_sync.exists(), str(live_sync))
+        if live_sync.exists():
+            body = json.loads(live_sync.read_text(encoding="utf-8"))
+            ctx.check("live_progress_path：带 processed/total/current（卡片画百分比与当前文件）",
+                      isinstance(body.get("processed"), int) and isinstance(body.get("total"), int)
+                      and "current" in body, {k: body.get(k) for k in ("processed", "total", "current")})
+            ctx.check("live_progress_path：收尾写成 status=done（宿主据此确认不是卡住）",
+                      body.get("status") == "done", body.get("status"))
+
+        live_async = ctx.tmpdir("prog_live_async") / "live.progress.json"
+        bulk2 = ctx.tmpdir("docs_bulk_live")
+        for i in range(1, 27):
+            (bulk2 / ("p%02d.txt" % i)).write_text(
+                "Liveprobe%d synthetic document\n\nAbstract\n\nUnique token liveprobe%d.\n" % (i, i),
+                encoding="utf-8")
+        r9 = e.call("ingest", {"kb_root": str(kb), "paths": [str(bulk2)], "async_if_large": True,
+                               "live_progress_path": str(live_async)})
+        j9 = r9.get("job_id")
+        ctx.check("live_progress_path：26 篇仍然自动转后台", isinstance(j9, str) and len(j9) > 0, j9)
+        if j9:
+            _status_until_done(e, j9, kb, ctx, "批量入库（live 进度）", tries=60)
+            ok_live = False
+            for _ in range(20):
+                if live_async.exists():
+                    try:
+                        ab = json.loads(live_async.read_text(encoding="utf-8"))
+                    except Exception:                             # noqa: BLE001
+                        ab = {}
+                    if ab.get("status") == "done" and (ab.get("total") or 0) >= 26:
+                        ok_live = True
+                        break
+                time.sleep(0.3)
+            ctx.check("live_progress_path：异步子进程继续写同一份文件（total≥26 且收尾 done）",
+                      ok_live, live_async.read_text(encoding="utf-8")[:160] if live_async.exists() else "缺失")
 
         # ── ⑩ 清库安全阀 + 真清 ────────────────────────────────────────────
         # 注意协议形状：serve 的信封恒为 {"ok": true, "response": …}，命令级失败在 **response 内部**

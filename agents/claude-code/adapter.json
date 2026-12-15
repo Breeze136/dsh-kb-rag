@@ -1,0 +1,41 @@
+{
+  "id": "claude-code",
+  "displayName": "Claude Code",
+  "status": "verified",
+  "version": 1,
+  "detect": {
+    "commands": ["claude"],
+    "versionArgs": ["--version"],
+    "minVersion": "2.0.0",
+    "features": ["plugin", "mcp"]
+  },
+  "install": {
+    "marketplace": {
+      "source": "{{MARKETPLACE_DIR}}",
+      "name": "dsh-kb-rag",
+      "addArgs": ["plugin", "marketplace", "add", "{{source}}", "--json"],
+      "listArgs": ["plugin", "marketplace", "list", "--json"]
+    },
+    "plugin": {
+      "selector": "kb-rag@dsh-kb-rag",
+      "addArgs": ["plugin", "install", "{{selector}}", "--json"],
+      "verifyArgs": ["plugin", "list"]
+    },
+    "mcp": {
+      "serverName": "kb-rag",
+      "verifyArgs": ["mcp", "list"]
+    },
+    "uninstallArgs": ["plugin", "uninstall", "kb-rag@dsh-kb-rag", "--json"],
+    "marketplaceRemoveArgs": ["plugin", "marketplace", "remove", "dsh-kb-rag"]
+  },
+  "ui": {
+    "capabilities": ["terminal"],
+    "format": "terminal",
+    "width": 100,
+    "color": true
+  },
+  "env": {
+    "KB_MCP_FORMAT": "{{FORMAT}}",
+    "KB_RAG_ROOT": "{{KB_ROOT}}"
+  }
+}

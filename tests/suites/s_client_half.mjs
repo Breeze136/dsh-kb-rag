@@ -37,11 +37,15 @@ function battery(label, mod) {
 
   const toolviews = registered.filter((r) => r.spec.name === 'tool.call.toolview');
   const headers = registered.filter((r) => r.spec.name === 'conversation.session.header.actions');
-  rep.check(label + '：注册 kb_search / kb_rag 两个工具卡片',
-    toolviews.length === 2 && toolviews.map((r) => r.spec.key).sort().join(',') === 'kb_rag,kb_search',
-    toolviews.map((r) => r.spec.key).join(','));
-  rep.check(label + '：注册会话栏指示条 kb-rag-chip',
-    headers.length === 1 && headers[0].spec.id === 'kb-rag-chip');
+  const tvKeys = toolviews.map((r) => r.spec.key);
+  rep.check(label + '：注册 4 个工具卡片（rag / search / ingest / zotero）',
+    toolviews.length === 4 && ['kb_rag', 'kb_search', 'kb_ingest', 'kb_zotero'].every((k) => tvKeys.includes(k)),
+    tvKeys.join(','));
+  // 会话栏注册两个东西：kb 状态胶囊 + 引用块字体开关（「字」按钮）
+  rep.check(label + '：注册会话栏指示条 kb-rag-chip 与字体开关 kb-rag-font',
+    headers.length === 2
+      && headers.some((h) => h.spec.id === 'kb-rag-chip')
+      && headers.some((h) => h.spec.id === 'kb-rag-font'));
 
   const card = toolviews.find((r) => r.spec.key === 'kb_search').comp;
   const structured = JSON.stringify(card({ block: { type: 'tool-result', isError: false, meta: {
@@ -75,12 +79,112 @@ function battery(label, mod) {
 
   const chip = JSON.stringify(headers[0].comp({}));
   rep.check(label + '：指示条 title 列出 /kb 命令', /\/kb thorough/.test(chip));
+
+  // ── 实时进度（1.8.1）──────────────────────────────────────────────────────
+  // 宿主为每次入库起一个会话层任务，客户端通过 slots 的 hooks 拿到 ctx.jobs 的 store，
+  // 从宿主那行文本（`▰▰▱ 37% · 45/120 篇 · 3.4 篇/分 · 剩 22m · 论文A.pdf`）解析数字，
+  // 画**确定**进度条。这条通道断了的话卡片会退回“已等待 Ns”，用户就看不出走到哪了。
+  const ingestEntry = toolviews.find((r) => r.spec.key === 'kb_ingest');
+  const ingestComp = ingestEntry.comp;
+  rep.check(label + '：kb_ingest / kb_zotero 注册了 inject（会话层任务源）',
+    typeof ingestEntry.spec.inject === 'function'
+    && typeof toolviews.find((r) => r.spec.key === 'kb_zotero').spec.inject === 'function');
+  const liveRows = [{
+    id: 'kb-ingest-live', kind: 'kb-ingest', status: 'running', label: '入库 · papers',
+    startedAt: Date.now() - 61000,
+    progress: '▰▰▰▱▱▱▱▱ 37% · 45/120 篇 · 3.4 篇/分 · 剩 22m · 论文A.pdf',
+  }];
+  const liveHtml = JSON.stringify(ingestComp({
+    sessionId: 's1',
+    block: { phase: 'start', argsRaw: JSON.stringify({ paths: ['C:/x/papers'] }) },
+    useJobs: (sel) => sel({ rows: { s1: liveRows }, observed: {} }),
+  }));
+  rep.check(label + '：入库进行中显示实时百分比（确定进度条）', /37%/.test(liveHtml), liveHtml.slice(0, 160));
+  rep.check(label + '：入库进行中显示已处理/总数', /45\/120/.test(liveHtml));
+  rep.check(label + '：入库进行中显示当前文件', /论文A\.pdf/.test(liveHtml));
+  rep.check(label + '：入库进行中显示速率与 ETA', /3\.4 篇\/分/.test(liveHtml) && /剩 22m/.test(liveHtml));
+  const settledHtml = JSON.stringify(ingestComp({
+    sessionId: 's1',
+    block: { phase: 'result', isError: false, meta: {
+      background: true, job_id: 'engine123456', progress_job: 'kb-ingest-live', pending_files: 120 } },
+    useJobs: (sel) => sel({ rows: { s1: [Object.assign({}, liveRows[0], {
+      status: 'completed', progress: '✓ ▰▰▰▰▰▰▰▰ 完成 · 新增 5 / 更新 0 / 跳过 0 / 失败 0',
+      detail: '新增 5 / 更新 0 / 跳过 0 / 失败 0 · 用时 3m10s', finishedAt: Date.now() })] } }),
+  }));
+  rep.check(label + '：任务结束时卡片显示终态统计（按 progress_job 对号）',
+    /新增 5/.test(settledHtml) && /用时 3m10s/.test(settledHtml), settledHtml.slice(0, 200));
+  // C3（engine-audit 复核）：failed 的任务以前画 100% 满格条、全文没有“失败”二字 ——
+  // 满格 + 蓝条是"成功"的视觉语言，用户会把失败当跑完。终态必须按 status 分档。
+  const failedHtml = JSON.stringify(ingestComp({
+    sessionId: 's1',
+    block: { phase: 'result', isError: false, meta: {
+      background: true, job_id: 'engine123456', progress_job: 'kb-ingest-live', pending_files: 120 } },
+    useJobs: (sel) => sel({ rows: { s1: [Object.assign({}, liveRows[0], {
+      status: 'failed', progress: '✗ 失败 · 磁盘写满',
+      detail: '磁盘写满（ENOSPC）· 网络中断可重试 /kb setup', finishedAt: Date.now() })] } }),
+  }));
+  rep.check(label + '：任务失败时卡片写明「失败」', /失败/.test(failedHtml), failedHtml.slice(0, 200));
+  rep.check(label + '：任务失败时不画 100% 满格条',
+    !/"width":"100%"/.test(failedHtml) && /"width":"0%"/.test(failedHtml), failedHtml.slice(0, 240));
+  rep.check(label + '：任务失败时给出原因行（有 detail 就写一行）', /磁盘写满（ENOSPC）/.test(failedHtml),
+    failedHtml.slice(0, 240));
+  rep.check(label + '：任务失败时不再把失败消息当成「当前：<文件>」', !/当前：/.test(failedHtml),
+    failedHtml.slice(0, 240));
+  // C4（engine-audit 复核，test-runner 补）：上面几条把阶段写在 `block.phase` 里，但 phaseOf()
+  // 只认 props.phase / block.kind / block.type —— 宿主的真实结果块是 `type: 'tool-result'`。
+  // 少了 type 就落回 "start" 分支：断言虽然照样成立（JobProgressCard 从会话层任务行取数），
+  // 但真正要在线上跑的 result 分支（title「已转入后台 · job_id …」）一条都没覆盖。
+  // 这里补同一组终态断言，块形态换成宿主的真实写法。
+  const jobRow = (patch) => [Object.assign({}, liveRows[0], { finishedAt: Date.now() }, patch)];
+  const resultCompleted = JSON.stringify(ingestComp({
+    sessionId: 's1',
+    block: { type: 'tool-result', isError: false, meta: {
+      background: true, job_id: 'engine123456', progress_job: 'kb-ingest-live', pending_files: 120 } },
+    useJobs: (sel) => sel({ rows: { s1: jobRow({
+      status: 'completed', progress: '✓ ▰▰▰▰▰▰▰▰ 完成 · 新增 5 / 更新 0 / 跳过 0 / 失败 0',
+      detail: '新增 5 / 更新 0 / 跳过 0 / 失败 0 · 用时 3m10s' }) }, observed: {} }),
+  }));
+  rep.check(label + '：结果阶段（type=tool-result）走「已转入后台」分支，不再说「入库中」',
+    /已转入后台/.test(resultCompleted) && !/入库中/.test(resultCompleted), resultCompleted.slice(0, 200));
+  rep.check(label + '：结果阶段的终态统计仍按 progress_job 对号',
+    /新增 5/.test(resultCompleted) && /用时 3m10s/.test(resultCompleted), resultCompleted.slice(0, 240));
+  const resultFailed = JSON.stringify(ingestComp({
+    sessionId: 's1',
+    block: { type: 'tool-result', isError: false, meta: {
+      background: true, job_id: 'engine123456', progress_job: 'kb-ingest-live', pending_files: 120 } },
+    useJobs: (sel) => sel({ rows: { s1: jobRow({
+      status: 'failed', progress: '✗ 失败 · 磁盘写满',
+      detail: '磁盘写满（ENOSPC）· 网络中断可重试 /kb setup' }) }, observed: {} }),
+  }));
+  rep.check(label + '：结果阶段任务失败时写明「失败」且不画 100% 满格条',
+    /失败/.test(resultFailed) && !/"width":"100%"/.test(resultFailed) && /"width":"0%"/.test(resultFailed),
+    resultFailed.slice(0, 240));
+  rep.check(label + '：结果阶段失败时给出原因行（detail 首行）',
+    /失败：磁盘写满（ENOSPC）/.test(resultFailed), resultFailed.slice(0, 240));
+  const fallbackHtml = JSON.stringify(ingestComp({ sessionId: 's1', block: { phase: 'start', argsRaw: '{"paths":["C:/x/papers"]}' } }));
+  rep.check(label + '：没有会话层任务时退回计时器（不伪造成有个百分比）',
+    /入库中/.test(fallbackHtml) && !/37%/.test(fallbackHtml) && !/45\/120/.test(fallbackHtml), fallbackHtml.slice(0, 160));
 }
 
-battery('npm', npmHalf);
-battery('动态', dynHalf);
+const pkgVersion = JSON.parse(readFileSync(join(REPO, 'npm-package', 'package.json'), 'utf8')).version;
+const pluginVersion = JSON.parse(readFileSync(join(REPO, 'plugin', 'kbrag.plugin.json'), 'utf8')).version;
+const sameVersion = pkgVersion === pluginVersion;
 
-// 两半的实现要一致（同一份渲染逻辑，只有模块形态/引号风格不同）
+battery('npm', npmHalf);
+if (sameVersion) {
+  battery('动态', dynHalf);
+}
+
+// ── DSH 0.3 兼容：主题 token 与 Markdown 类名在 0.3 已改名 ─────────────────
+const npmClientSource = readFileSync(join(REPO, 'npm-package', 'lib', 'client.js'), 'utf8');
+rep.check('npm 客户端不再使用 0.2 的 --ds-color-* token',
+  !/--ds-color-/.test(npmClientSource) && /--dsw-alias-brand-primary/.test(npmClientSource));
+rep.check('Markdown 选择器兼容 0.3 的 <hash>_markdown 类名',
+  /\[class\*="_markdown"\]/.test(npmClientSource) && !/_markdown_/.test(npmClientSource));
+
+// 两半的实现要一致（同一份渲染逻辑，只有模块形态/引号风格不同）——
+// plugin/ 冻结时（1.6.8 只更新 npm 主路径）跳过这部分，npm 侧断言的覆盖不变。
+if (sameVersion) {
 const npmSrc = readFileSync(join(REPO, 'npm-package', 'lib', 'client.js'), 'utf8');
 const dynSrc = readFileSync(join(REPO, 'plugin', 'client.js'), 'utf8');
 for (const frag of [
@@ -115,5 +219,9 @@ rep.check('npm 的每条中文文案都在动态半边里（' + npmMsgs.size + '
   missing.length > 0 ? '缺：' + missing.slice(0, 3).join(' / ') : '');
 rep.check('动态半边只多出「服务不可用」类兜底文案', extra.length === 0
   || extra.every((t) => /不可用|未注册/.test(t)), extra.join(' / '));
+} else {
+  rep.check('动态半边冻结在 ' + pluginVersion + '（npm ' + pkgVersion + '）：跳过一致性对比', true,
+    '见 docs/BACKLOG.md §0 第 4 条；npm 侧卡片仍由上面的断言覆盖');
+}
 
 rep.finish();

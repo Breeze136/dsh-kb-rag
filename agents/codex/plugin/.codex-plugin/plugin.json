@@ -1,0 +1,50 @@
+{
+  "version": "1.7.0",
+  "name": "kb-rag",
+  "description": "本地文献知识库（PDF / Zotero → 单个 SQLite 索引，纯本地嵌入与精排）的检索与 RAG 问答插件。\n\nAliases: @kb-rag, kb, 知识库.\n\n需要查文献里的事实、术语、数据或机制，要把几篇文献综合起来讲，要确认某个数字在原文里到底是实测还是作者推断，或者要把一批 PDF / Zotero 库入进知识库时使用。检索请用英文术语串（库内正文以英文为主），引用一律带 DOI 链接。",
+  "author": {
+    "name": "Breeze136"
+  },
+  "homepage": "https://github.com/Breeze136/dsh-kb-rag",
+  "repository": "https://github.com/Breeze136/dsh-kb-rag",
+  "license": "MIT",
+  "keywords": [
+    "kb-rag",
+    "rag",
+    "knowledge-base",
+    "literature",
+    "papers",
+    "zotero",
+    "pdf",
+    "sqlite",
+    "embedding",
+    "rerank",
+    "citation",
+    "doi",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "kb-rag",
+    "shortDescription": "查本地文献库并带 DOI 引用作答",
+    "longDescription": "kb-rag 把本地 PDF 与 Zotero 文献库索引进一个 SQLite 文件，用本地嵌入（bge-small-zh）与本地精排（bge-reranker）做混合检索，再基于命中的证据作答。答案里的每条事实都带文献标题、年份与 DOI 链接，证据精确到章节与 PDF 页码；写温度、配比、时间、尺寸这类关键数字前，先用 kb_verify 核对原文是实测还是作者推断。所有计算都在本机完成，不需要联网也不需要上传文献。",
+    "developerName": "Breeze136",
+    "category": "Education & Research",
+    "capabilities": [
+      "Read",
+      "Write",
+      "Interactive"
+    ],
+    "websiteURL": "https://github.com/Breeze136/dsh-kb-rag",
+    "defaultPrompt": [
+      "用 kb_search 在知识库里查石墨烯在铜箔上的成核温度，并给出文献出处",
+      "把 <你的 PDF 目录> 下的 PDF 全部入库建索引，然后告诉我库里有多少篇文档",
+      "综述石墨烯在铜基底上 CVD 生长的成核机制，跨文献综合并逐句标引用"
+    ],
+    "brandColor": "#1f5fa8",
+    "composerIcon": "./assets/icon-512.png",
+    "logo": "./assets/icon-512.png",
+    "screenshots": []
+  }
+}

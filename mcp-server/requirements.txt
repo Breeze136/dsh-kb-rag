@@ -1,1 +1,13 @@
-mcp>=1.2.0
+mcp>=1.2.0,<2
+# Why the floor stays at 1.2.0 (review P3-6, 2026-12-10):
+#   * server.py only uses the FastMCP 1.x surface (tool / resource / mcp.run).
+#   * The optional MCP Apps face (KB_MCP_APP=1) also passes meta= to tool()/resource().
+#     That keyword is missing on older 1.x SDKs (present in the 1.29.1 installed here;
+#     the exact first version was not verified offline, so the floor is not raised).
+#   * On an old SDK, server._register and render_app.register catch TypeError and
+#     register without meta=: the server still starts and all 14 tools register; only
+#     kb_rag's _meta lacks ui/resourceUri, which kb_mcp_status reports honestly.
+#   * Install scripts pin the same "mcp>=1.2.0,<2" spec, so do not raise this floor
+#     alone; for the full MCP Apps face install the newest 1.x (<2).
+# Keep this file ASCII-only: pip decodes requirements files with the locale encoding
+# (cp936 on Chinese Windows) unless a BOM or coding cookie is present.

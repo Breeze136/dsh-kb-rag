@@ -1,0 +1,90 @@
+# kb-paper 声明式清单：SKILL.md 用它决定「这一次要加载哪几块」。
+# 设计原则：按加载条件切块，不按主题切；常驻 ≤17 KB，单次激活 ≤30 KB。
+
+name: kb-paper
+version: 1.0.0
+status: stable
+
+always_load:
+  - core/constitution.md             # 法则（可判定，带编号）
+  - core/artifact-contract.md        # 产物 schema（人工矫正与闸门共用）
+  - core/state-machine.md            # 阶段 / 门 / 回退
+
+axes:
+  stage:
+    detect: |
+      读 <paper-id>/state.yaml 的 stage 字段。没有 state.yaml 就是 S0。
+      用户口头要求跳到某阶段时，先检查该阶段的入口门是否已过；未过则拒绝跳转并说明缺什么。
+    values:
+      S0: stages/s0-intake.md
+      S1: stages/s1-corpus.md
+      S2: stages/s2-evidence.md
+      S3: stages/s3-argument.md
+      S4: stages/s4-draft.md
+      S5: stages/s5-polish.md
+      S6: stages/s6-audit.md
+      S7: stages/s7-deliver.md
+    default: S0
+    multi: false
+
+  paper_type:
+    detect: |
+      从 00-brief.md 的 paper_type 取；缺失时按用户描述推断（有完整实验链=research，
+      短结论=letter，文献整合=review，方法学为主=methods）。写进 brief 后不再改，除非重新立项。
+    values:
+      research: routes/paper-type/research.md
+      letter:   routes/paper-type/letter.md
+      review:   routes/paper-type/review.md
+      methods:  routes/paper-type/methods.md
+    default: research
+    multi: false
+
+  journal:
+    detect: |
+      取 00-brief.md 的 target_journal。只认用户明说的刊名；不确定就用 generic，
+      并在 brief 里标 TBD（G0 会拦住）。
+    values:
+      nature:   routes/journal/nature.md
+      nat-phys: routes/journal/nat-phys.md
+      nat-comm: routes/journal/nat-comm.md
+      prl:      routes/journal/prl.md
+      prb:      routes/journal/prb.md
+      generic:  routes/journal/generic.md
+    default: generic
+    multi: false
+
+  language:
+    detect: |
+      取 00-brief.md 的 language_route。默认 zh-to-en：中文思考稿 → 英文成稿。
+    values:
+      zh-to-en: routes/language/zh-to-en.md
+      en:       routes/language/en.md
+    default: zh-to-en
+    multi: false
+
+adapters:                            # 只在真的要调那个能力时加载
+  - when: 检索 / 取证 / 判级 / 盘点
+    path: adapters/kb-rag.md
+  - when: S4 起草、S5 润色、S6 审计（外部写作 skill 可选）
+    path: adapters/writing-skills.md
+  - when: S7 排版交付（office / LaTeX，可选）
+    path: adapters/office.md
+
+templates:                           # 写产物时复制空表，不要在 SKILL.md 里内联格式
+  brief:        templates/00-brief.md
+  profile:      templates/research-profile.md
+  corpus:       templates/01-corpus.md
+  evidence:     templates/EV-card.json
+  claim_map:    templates/claim-map.yaml
+  section:      templates/section-contract.md
+  audit:        templates/audit-report.md
+  handoff:      templates/HANDOFF.md
+
+scripts:
+  init: scripts/init_paper_dir.py
+  gate: scripts/gate.py
+
+budget:                              # 自查用：超了就说明该再切一块
+  always_load_kb: 17
+  per_activation_kb: 30
+  stage_file_kb: 6

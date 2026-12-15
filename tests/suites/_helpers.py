@@ -66,17 +66,17 @@ SAMPLE_DOCS = {
         "Methods\n\nCopper foils were annealed at 1050 C in hydrogen before growth, and "
         "methane was introduced as the carbon source for 30 minutes.\n\n"
         "Results\n\nDomain coalescence reduces the sheet resistance of the transferred film.\n"),
-    "walls.txt": (
-        "Conductive domain walls in ferroelectric thin films\n\n"
-        "Abstract\n\nConductive domain walls in bismuth ferrite are probed by conductive atomic "
-        "force microscopy at room temperature in ambient conditions.\n\n"
-        "Methods\n\nSingle crystals were cleaved and contacted with gold-coated probes before "
-        "the current maps were acquired at several bias voltages.\n"),
+    "transfer.txt": (
+        "Transfer-free graphene transistors on sapphire\n\n"
+        "Abstract\n\nGraphene field-effect transistors are fabricated on sapphire and the "
+        "contact resistance is measured.\n\n"
+        "Methods\n\nThe graphene channel was patterned by lithography before metal contacts "
+        "were deposited.\n"),
 }
 
 
 def write_docs(dirpath: Path, docs=None):
-    """写几篇合成的样例文档（题材统一用石墨烯/铁电，符合仓库的示例约定）。"""
+    """写几篇合成的样例文档（题材统一用石墨烯，符合仓库的示例约定）。"""
     dirpath.mkdir(parents=True, exist_ok=True)
     out = []
     for name, text in (docs or SAMPLE_DOCS).items():

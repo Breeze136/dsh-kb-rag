@@ -17,6 +17,13 @@ const root = resolve(here, '..');
 const GUIDANCE = resolve(root, 'npm-package/lib/guidance.js');
 const HOST = resolve(root, 'plugin/host.js');
 
+// 动态半边（plugin/host.js）已于 2026-12-06 退役：那份文件只剩空壳，没有镜像块可同步。
+// 单实现（npm-package/lib/index.js）直接 `import ... from "./guidance.js"`，天然不会漂移。
+if (readFileSync(HOST, 'utf8').includes('动态半边已退役')) {
+  console.log('[sync-host-guidance] 动态半边已退役 → 跳过镜像同步/检查（guidance.js 为唯一源）');
+  process.exit(0);
+}
+
 const START = '    // >>> kb-guidance-mirror（由 tools/sync-host-guidance.mjs 从 npm-package/lib/guidance.js 生成，勿手改）';
 const END = '    // <<< kb-guidance-mirror';
 
@@ -39,7 +46,14 @@ const block = [
   END,
 ].join('\n');
 
-const src = readFileSync(HOST, 'utf8');
+// 行尾必须先归一：guidance.js 与 block 都是 LF，而 Windows 检出（core.autocrlf=true）拿到的
+// host.js 是 CRLF。若拿 CRLF 的 host.js 直接与 LF 的 block 比对，无论内容多正确都会判"漂移"
+// —— 2026-11-17 实测的就是这个假阳性（HEAD 里的镜像块逐字正确，--check 却退出 1）。
+// 所以：读入后统一成 LF 做匹配/比对，写回时再按原文件的行尾风格还原（Windows 检出 → CRLF，
+// 这样 git 看不到多余改动；LF 工作区仍是 LF）。
+const srcRaw = readFileSync(HOST, 'utf8');
+const crlf = srcRaw.includes('\r\n');
+const src = srcRaw.replace(/\r\n/g, '\n');
 const startIdx = src.indexOf(START);
 const endIdx = src.indexOf(END);
 let next;
@@ -58,5 +72,5 @@ if (process.argv.includes('--check')) {
   console.error('!! 镜像块已漂移：跑 node tools/sync-host-guidance.mjs 重新生成');
   process.exit(1);
 }
-writeFileSync(HOST, next, 'utf8');
+writeFileSync(HOST, crlf ? next.replace(/\n/g, '\r\n') : next, 'utf8');
 console.log((next === src ? '无需改动' : '已更新') + '：plugin/host.js 的 kb-guidance-mirror 块（整份 guidance.js）');

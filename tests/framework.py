@@ -111,7 +111,10 @@ def discover(pattern=None, include_slow=False):
                 continue
             out.append(("py", p, meta))
         else:
-            meta = {"id": p.stem.lstrip("s_"), "title": p.stem, "tags": [], "node": True,
+            # id 用"去掉 s_ 前缀"，不是 str.lstrip("s_")：lstrip 按字符集剥，
+            # s_setup_job → etup_job（报告里出现过一次，看着像丢了个套件）。
+            stem = p.stem[2:] if p.stem.startswith("s_") else p.stem
+            meta = {"id": stem, "title": p.stem, "tags": [], "node": True,
                     "slow": ".slow." in p.name}
             if meta["slow"] and not include_slow:
                 continue

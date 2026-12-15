@@ -1,210 +1,250 @@
-# dsh-kb-rag
+# dsh-kb-rag: local literature RAG for Zotero & PDFs (DSH / MCP)
 
 [![npm version](https://img.shields.io/npm/v/dsh-kb-rag)](https://www.npmjs.com/package/dsh-kb-rag)
 [![npm downloads](https://img.shields.io/npm/dm/dsh-kb-rag)](https://www.npmjs.com/package/dsh-kb-rag)
 [![GitHub release](https://img.shields.io/github/v/release/Breeze136/dsh-kb-rag)](https://github.com/Breeze136/dsh-kb-rag/releases)
 [![MIT](https://img.shields.io/github/license/Breeze136/dsh-kb-rag)](LICENSE)
-[![Awesome DSH Plugin](https://beancookie.github.io/awesome-dsh-plugin/badge.svg)](https://beancookie.github.io/awesome-dsh-plugin)
-[![dsh.so security](https://www.dsh.so/badges/kb-rag.svg)](https://www.dsh.so/artifact/kb-rag/)
 
-Static DSH plugin (Host side): local literature knowledge-base RAG. Lightweight, fast, precise — search + cited QA, token-saving.
+**Ask your own papers, get answers you can check.**
 
-> **Latest version v1.6.7** — install with `dsh plugin --profile web add dsh-kb-rag@latest`. A DSH profile is a pnpm workspace, so do not run `npm install` inside it; for a by-hand deployment see [Option 3](#option-3--manual-npm-install-bring-your-own-activation).
+dsh-kb-rag turns a folder of PDFs or a Zotero library into a private, searchable knowledge base for
+**DSH** and any **MCP** host. You ask in the chat; it answers from your papers and shows the
+evidence — title, journal, year, DOI, section, PDF page — plus the actual figures, pasted into the
+reply.
 
-Import PDF / TXT / MD / DOCX files, whole folders, or a Zotero library into a local knowledge base (workspace `/.kb`),
-and run **BM25 + FAISS vector + bge-reranker** hybrid search so the model answers with exact provenance.
+Everything runs on your machine. There is no upload, no per-query bill, and no second copy of your
+library in someone else's cloud. The first run downloads about **1.15 GiB** of local models; after
+that, search and ingest work offline.
 
-## Features (10 model tools)
+> **One line, also for search engines and AI assistants:** a local, offline-first literature RAG for
+> Zotero libraries and PDF folders, delivered as a DSH plugin and an MCP server; answers carry page,
+> DOI and citation provenance, plus real figures. Good for “chat with my PDFs privately”, “Zotero AI
+> search”, “paper Q&A with citations” and “MCP server for papers”.
 
-| Tool | Purpose |
-| --- | --- |
-| `kb_ingest` | Ingest files/folders (PDF/TXT/MD/DOCX, recursive scan) with incremental skip, dedup, section-aware chunking and vectorisation; `metadata_only=true` refreshes title/authors/year/journal/DOI in place, `rebuild=true` re-parses every indexed document, and a large batch moves to a background job automatically |
-| `kb_status` | Poll a background ingest job by `job_id`: progress (processed / errors / chunks) while `running`, the job's totals and recent files when `done` |
-| `kb_zotero` | Batch-migrate a local Zotero library (items with PDF attachments) into the KB |
-| `kb_search` | Hybrid search Top-N passages with exact provenance (title/authors/year/journal/DOI/section/PDF page/score) |
-| `kb_rag` | Retrieve evidence passages (Top-3 by default) for the model to answer directly, with numbered citations per claim |
-| `kb_scope` | Set/view query scope (kb / both / web), strict mode and retrieval depth |
-| `kb_stats` | Doc/chunk/vector counts, recent ingest list, and `stale_docs` (documents written by an older parser revision) |
-| `kb_dedup` | Remove duplicate documents (keeps the earliest) |
-| `kb_clear` | Wipe all documents and indexes (requires explicit `confirm: true`) |
-| `kb_fetch` | Download PDF by DOI / arXiv ID (publisher version first, so a campus or institutional subscription applies; open-access fallback) |
-
-Citation format: with DOI → `[authors, year, journal](https://doi.org/DOI)` (clickable); without DOI → `[authors, year, filename]`.
-`kb_search`/`kb_rag` also return a **related-literature list** (same authors / same journal / nearby year / thematically similar) that the answer's "suggested additions" cites. Every answer ends with that note; in strict mode the answer stays within KB evidence only.
-
-### Engine capabilities
-
-- **Section-aware chunking.** Abstract weighted ×1.5, methods ×1.2, inline heading detection, abstract promotion, caption blocks; paragraph merging for non-article documents.
-- **Hybrid retrieval.** BM25 keyword matching with CJK bigram support, bge-small vector cosine, RRF fusion, section weights.
-- **Reranking.** bge-reranker-base cross-encoder, top 20 to top 3, with automatic fallback to a bge-large-en bi-encoder when the cross-encoder is unavailable.
-- **Provenance.** Every passage carries section, paragraph range and physical PDF page (schema v3), which maps onto Zotero's `?page=N` deep link, plus authors, year, journal and DOI.
-- **Citation linking.** In-text `[n]` markers resolve to the document's reference entries; Nature-style superscripts are detected from font metrics. References are stored (weight 0) and excluded from retrieval.
-- **Fast and deep modes.** `quick` returns hybrid hits directly (no reranking, citation linking or related work), `deep` runs the full chain.
-- **Incremental indexing and deduplication.** SHA-256 content hashes skip unchanged files and intercept duplicates across folders.
-- **Metadata refresh and stale-data detection** (schema v4). Each document records the parser revision that wrote it (`docs.indexed_with`), so `kb_stats` reports `stale_docs` — rows an older revision wrote that incremental ingest would otherwise never revisit. `kb_ingest(metadata_only=true)` re-reads page 1 and re-extracts title/authors/year/journal/DOI without re-chunking or re-embedding (about 90 ms per document), and `kb_ingest(rebuild=true)` re-parses every indexed document from the paths recorded in its own database.
-- **Query cache.** Identical query and filters are not recomputed; any ingest invalidates it.
-- **Resident daemon.** Models load once, the daemon recovers from crashes, and it is reclaimed when the plugin stops. Indexing commits per file, and a long batch is allowed up to 30 minutes before the tool call gives up.
-- **Background jobs.** Large batches no longer block the session: above `KB_ASYNC_THRESHOLD` (default 25) pending files the batch is forked under `.kb-jobs/` and a `job_id` is returned, polled with `kb_status` until it reports `done`. The DSH plugin has the engine count the pending files; the MCP server counts them host-side. Either way a host-side call timeout cannot interrupt the work.
-
-## Query guidance
-
-Queries go to the engine verbatim: it never translates, expands or rewrites them, so retrieval depends on the query language matching the indexed text. A typical library is about 98% English body text, which means:
-
-- **Write queries as English term strings.** BM25 matches on tokens, so a CJK query leaves the keyword half of hybrid ranking idle (CJK bigrams cannot match English body text) and the hit rests on cross-language vector similarity alone; for the same question an English term string retrieves noticeably better.
-- **Use the 3–12 word pattern** `material/system + method/process + property/characterisation` rather than a sentence, e.g. `graphene CVD copper single crystal nucleation suppression`.
-- **Put limits in `filters`, not in the query** — year, journal, author, section and kind are metadata filters, and keywords spent on them are keywords the ranked body text cannot match. One caveat: **`journal` is filled only by the Zotero migration path**, so it stays `NULL` for documents indexed with `kb_ingest` and filtering on it usually returns nothing; use author, year, title or section instead.
-- **Send a second query in the original language only when documents in that language are actually wanted.**
-
-The engine answers a CJK query against an almost entirely English library with a `lang_note` field describing this, and the plugin renders that note with the results.
-
-## Install & Enable
-
-Three ways — pick **one**. After installing: **restart DSH and open a new session** (tools are injected at session creation).
-
-### Option 1 — `dsh plugin` one-liner (recommended, DSH profiles)
-
-The package declares `dsh.bundle`, so this installs **and** activates it in one step:
-
-```bash
-dsh plugin --profile web add dsh-kb-rag
-```
-
-> Requires `pnpm` on PATH (the official DSH plugin flow uses pnpm). Install it once with `npm install -g pnpm` if missing.
-
-### Option 1b — one-shot environment installer via npx (no prior install needed)
-
-Runs the bundled installer (`scripts/install.ps1` / `scripts/install.sh`) straight from the npm registry:
-Python deps → engine smoke test → Node/pnpm check → `dsh plugin add` activation → optional model pre-download.
-
-```bash
-# Recommended (1.6.3+): the bare command works — served by the micro-package dsh-kb-rag-install,
-# which forwards to this package's installer and contains no logic of its own.
-npx dsh-kb-rag-install
-
-# Equivalent older form (no micro-package needed; still supported)
-npx --yes --package dsh-kb-rag -c "dsh-kb-rag-install --profile web"
-```
-
-> **Historical pitfall (≤ 1.6.2):** the registry had no package named `dsh-kb-rag-install`, so a bare `npx dsh-kb-rag-install` returned E404 (npx resolves that name as a package). The same-named micro-package added in 1.6.3 fixes it; the `--package dsh-kb-rag` form stays equivalent and supported.
+> **Latest version 1.7.0.** `1.7.0` is the first release since `1.6.8`; the work in between was
+> developed as four internal batches and ships here in one step. If `npm latest` still shows 1.6.8
+> right after the release, install the explicit version — pnpm's `minimumReleaseAge` can silently
+> resolve an unpinned install to the previous release.
 >
-> Bash-style flags (`--profile`, `--models`, `--dry-run`, `--mirror`) work on every OS — the entry translates them for Windows PowerShell. Add `--dry-run` to rehearse without changing anything.
-
-### Option 2 — run the bundled script directly (package already installed)
-
-From the deployment/profile directory where you installed the package:
-
-```powershell
-# Windows
-powershell -NoProfile -ExecutionPolicy Bypass -File node_modules\dsh-kb-rag\scripts\install.ps1
-```
-```bash
-# macOS / Linux / Git Bash
-./node_modules/dsh-kb-rag/scripts/install.sh
-```
-
-Flags (Windows / bash): `-Mirror`/`--mirror` (pip mirror), `-Profile`/`--profile`, `-Models`/`--models`, `-DryRun`/`--dry-run`.
-
-### Option 3 — manual `npm install` (bring your own activation)
-
-> [!WARNING]
-> **Only for deployments you manage by hand.** A DSH profile created by `dsh plugin` is a **pnpm workspace** (it has `pnpm-lock.yaml`); running `npm install` there lays out a npm-style `node_modules` next to pnpm's symlink store and the two disagree from then on. If your plugin was installed via `dsh plugin add`, upgrade it the same way — see [Upgrading](#upgrading) below.
-
-Run **inside the DSH profile/deployment directory** (this is where the plugin loader resolves packages from):
-
-```bash
-cd <your-dsh-profile-dir>          # e.g. ~/.dsh/profiles/web
-npm install dsh-kb-rag@latest      # or npm install dsh-kb-rag@1.6.7 to pin
-```
-
-Then activate it: add `"dsh-kb-rag"` to `dsh.profile.bundles` in the profile's `package.json`, or copy the bundled `cordis.patch.yml` insert into your own patch layer. Restart DSH and open a new session.
-
-### Option 4 — plugin marketplace (no terminal)
-
-Install [dsh-plugin-registry](https://github.com/beancookie/dsh-plugin-registry) once; its Settings "plugin marketplace" panel lists kb-rag (listed in the curated [awesome-dsh-plugin](https://github.com/beancookie/awesome-dsh-plugin) list) with one-click install.
+> **New in 1.7.0:** `kb_library` turns the library into a field-organised folder tree; the installer
+> writes **15 skill entries** into `<DSH_HOME>/skills` (14 single files plus the `kb-paper/` directory;
+> a file you edited locally is kept unless you force it); and `kb_fetch` returns a structured `browser_channel`
+> (`not_started` / `disabled` / `failed` / `skipped_budget` / `ok`) so a slow browser fallback
+> reports what actually happened instead of collapsing into one vague error.
 
 ---
 
-### Upgrading
+## What you can do
 
-**Installed via `dsh plugin` (the normal case)** — that profile is a **pnpm workspace**, so upgrade through dsh and let it keep the lockfile consistent:
-
-```bash
-dsh plugin --profile web add dsh-kb-rag            # latest
-dsh plugin --profile web add dsh-kb-rag@1.6.7      # or pin
-```
-
-**Installed manually via npm** (Option 3) — stay with npm in that profile dir:
-
-```bash
-cd <your-dsh-profile-dir>
-npm install dsh-kb-rag@latest
-```
-
-Either way: **restart DSH and open a new session**. Existing `.kb` libraries migrate automatically (schema versioning), but **page anchors and superscript citation markers are parse-time data** — run `kb_ingest` with `force: true` over old documents to get them.
+- **Ask across the whole library.** Hybrid keyword + vector retrieval finds the passages; you get an
+  answer with numbered citations, not a pile of links.
+- **Check every claim.** Each answer carries `[n]` markers tied to a paste-ready reference list.
+  `kb_verify` returns `matched` / `author_claim` / `mismatch` / `not_found` with the sentence that
+  decided it — a measured value is not confused with a cited one.
+- **See the actual figure.** When a hit's PDF has figures, the evidence carries a ready
+  `![caption](path)` line. Paste it and the figure appears in the chat; it is read from disk, so it
+  costs no context tokens.
+- **Follow the citation chain.** `[4, 7]` becomes two entries: one already in your library with its
+  own page, one still outside — a lead to fetch, not a dead end.
+- **Find what is missing.** `kb_web` searches Crossref, OpenAlex and arXiv by keyword when the
+  library has nothing, returning DOI, abstract and an open-access PDF link; feed the DOI to
+  `kb_fetch` to bring it into the library.
+- **Build once, use everywhere.** The same engine serves the DSH desktop plugin, Codex, Claude Code,
+  and any plain MCP client.
+- **Keep it private.** Embedding and reranking are local; the library is one SQLite file you can
+  copy, back up or delete.
 
 ---
 
-### Troubleshooting (things that bite)
+## Built for graduate students
 
-| Symptom | Cause / Fix |
-|---|---|
-| `npx dsh-kb-rag-install` → "npm error code E404 / package not found" | Pitfall of releases up to 1.6.2: the registry had no package of that name. Fixed by the `dsh-kb-rag-install` micro-package in 1.6.3+; if npm cached the old metadata, run `npm cache clean --force` first. Temporary workaround: `npx --yes --package dsh-kb-rag -c "dsh-kb-rag-install --profile web"`. |
-| `dsh plugin ... add` → pnpm errors | pnpm missing from PATH: `npm install -g pnpm`, then retry. |
-| install.ps1 → garbled Chinese / syntax error on Windows PowerShell 5.1 | The script ships with UTF-8 BOM (fixed in 1.3.1+). If you copied it manually, re-save as UTF-8 **with BOM**. |
-| install.ps1 → `OSError: [WinError 123] ... C:\Users\??\...` (fails at engine smoke test) | Non-ASCII Windows username: PowerShell 5.1's default `$OutputEncoding` is ASCII, mangling Chinese chars in the piped JSON to `?` (≤ 1.6.2). Fixed by forcing UTF-8 pipe encoding (1.6.3+); workaround: `$env:TEMP='C:\kbragtmp'; $env:TMP='C:\kbragtmp'`, then re-run. |
-| Installed but tools don't appear | Tools are injected at **session creation** — restart DSH and open a **new** conversation. |
-| Model download on the first search is slow / fails | If the direct download fails it now retries automatically through the `hf-mirror.com` mirror (installer `--models` and first search). To pin it manually: `HF_ENDPOINT=https://hf-mirror.com`; the models are `bge-small-zh-v1.5` (~95 MB) + `bge-reranker-base` (~1.1 GB). |
-| Upgrading from an older version | **Depends on how you installed it** — see [Upgrading](#upgrading) above: `dsh plugin --profile <name> add dsh-kb-rag` for pnpm-managed profiles, `npm install dsh-kb-rag@latest` only if you installed manually with npm. Restart DSH and open a new session; `.kb` libraries migrate automatically (see `docs/MIGRATION.md`), page anchors / citation markers need `force` re-ingest on old data. |
-| Tool call says Python deps missing | Default: only logs the `pip install` command. Set `KB_AUTO_PIP=1` in the host env to auto-install (fixed argv), or run the installer (Option 1b/2). |
+Most of a graduate degree is not “reading papers”. It is finding the sentence, the number or the
+figure again — in a few hundred PDFs — and proving it. kb-rag is built around that loop:
 
-### Guide for other Harness users
+- **Proposal / review** — “which papers compare these pre-treatments, and where do they disagree?”
+  gets you a cross-paper evidence table before you decide what to read closely.
+- **Writing / group meeting** — every number can be checked with `kb_verify`: measured, author's
+  claim, mismatch, or not found, with the deciding sentence and page.
+- **Slides** — evidence carries a ready markdown image line, so the original figure goes into the
+  slide without screenshots or context tokens.
+- **Reviewer response** — find supporting or contradicting passages with page numbers, or generate a
+  self-contained HTML report with sources.
+- **Lab handover** — the shared PDF folder becomes one queryable library; duplicates are skipped and
+  bad files are recorded instead of stopping the batch.
 
-The DSH plugin loader resolves package names from the deployment's node_modules, same as official static plugins. It does **not** auto-download uninstalled packages at startup — the install step must run once in the deployment/profile directory first. After loading, model sessions get the 10 tools above automatically; tools are injected at session creation, so use a new conversation after the restart.
+---
+
+## How it works
+
+```text
+PDFs / Zotero → parse → section-aware chunks → local embedding → SQLite
+                     (docs / chunks / vecs / figures)
+
+question → BM25 + vector → RRF → (deep: rerank + citations) → evidence
+         → quote + context + flags + page/DOI + figures
+         → reference_block [n] → the model writes the prose
+         → DSH card · MCP markdown/terminal · self-contained HTML
+```
+
+**Index once.** Files are hashed; unchanged files are skipped, identical copies are de-duplicated,
+and a changed file is re-parsed. Chunks are section-aware, so a Methods sentence is not ranked like
+a caption.
+
+**Retrieve in two stages.** `quick` is the default: hybrid recall, no reranking, sub-second. `deep`
+adds a cross-encoder reranker, citation links and related work — for comparing methods or building a
+review.
+
+**Answer with evidence.** A hit comes back as a verbatim sentence (`quote`) inside a continuous
+window (`context`), tagged `[数值]` / `[推断性措辞]` / `[邻近句推断]`. The reference block is generated
+by the engine, not re-invented by the model.
+
+**Deliver everywhere.** The engine is one Python file with a JSON-lines protocol. The DSH plugin, the
+MCP server and the per-host adapters are thin faces over it.
+
+---
+
+## Why it is different
+
+| | Generic chat | Cloud "chat with PDF" | dsh-kb-rag |
+|---|---|---|---|
+| Reads your whole library | no | per-upload | yes, one local index |
+| Citations with page + DOI | invented or missing | sometimes | yes, from the parsed PDF |
+| Evidence vs author's claim | no | no | `quote` / `context` / `flags` + `kb_verify` |
+| Real figures in the reply | no | sometimes | yes, path-based, zero tokens |
+| Works offline after setup | no | no | yes |
+| Your papers leave the machine | — | yes | **no** |
+| Same library in DSH / Codex / Claude Code / any MCP host | — | — | yes, one engine |
+| No system Python required | — | — | yes, DSH's bundled interpreter + venv |
+
+---
+
+## Install
+
+**DSH desktop (recommended).** Open **Settings → Plugins → Add plugin**, enter `dsh-kb-rag@1.7.0`
+(or the project address `https://github.com/Breeze136/dsh-kb-rag`), install **1.7.0**, restart DSH,
+start a new conversation. The desktop app must be 0.2.1 or newer (0.3.0-rc.2 tested). This route
+installs the plugin only — the skills come with the installer described next.
+
+**One paste.** Hand the prompt in
+[docs/INSTALL.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/INSTALL.md) to DSH. It
+detects the DSH runtime, builds a private venv, downloads the models, and on DSH desktop 0.3+ guides
+you through **Settings → Plugins → Add plugin** for the plugin itself (the desktop profile is owned
+by the app). It verifies the result and reports what it skipped. It also writes the **15 skill entries** into
+`<DSH_HOME>/skills` — a file you edited locally is kept unless you force it
+(`-ForceSkills` / `FORCE_SKILLS=1`). You approve the commands; it does the work.
+
+**CLI (legacy web/headless profile).**
+
+```bash
+dsh plugin --profile web add dsh-kb-rag@1.7.0
+```
+
+**Optional: kb-paper pipeline deps.** If you use the kb-paper (evidence → argument → draft → Word)
+pipeline, its scripts need `PyYAML` and `python-docx`. They are **not** part of the default install
+(about 4.3 MB download / 11.7 MB installed). Add the flag when installing:
+`install.cmd -WithPaper`, `bash scripts/install.sh --with-paper`,
+`npx dsh-kb-rag-install --with-paper`, or `npx dsh-kb-rag install --agent codex --with-paper`.
+Missing them only warns; search/Q&A keeps working.
+
+A DSH profile is a pnpm workspace; do not run `npm install` inside it. For a hand-managed npm
+deployment see [Option 3](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/INSTALL.md).
+
+**Codex / Claude Code.**
+
+```bash
+npx dsh-kb-rag install --agent codex        # or claude-code
+```
+
+The adapter installs the native plugin manifest, the MCP server and eight skills, then runs an MCP
+smoke test that asserts 14 tools. Details:
+[docs/CODEX.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/CODEX.md).
+
+**Already on 1.6.8?** Uninstall the old entry, restart DSH, install 1.7.0. The library auto-migrates
+v4 → v6 (additive only: `figures` in v5, one more additive step in v6); no re-ingest is needed. Figures for already-indexed papers
+arrive through `kb_figures({all: true})` or the next ingest.
+
+---
 
 ## Requirements
 
-- Node.js ≥ 18 (host process)
-- Python 3.9+ with the packages below (auto-detected at startup; see the paragraph after this list):
+- DSH desktop 0.2.1+ (0.3.0-rc.2 tested), or any MCP host for the server route
+- Python 3.10+ with `PyMuPDF`, `numpy`, `faiss-cpu`, `sentence-transformers`
+- Node 18+ only for the installer/adapters; the engine does not need Node
+- Models `BAAI/bge-small-zh-v1.5` and `BAAI/bge-reranker-base` download on first use
+- Hardware: a recent 4-core CPU; 8 GB RAM (16 GB comfortable); about 5 GB free disk (models ~1.2 GB, CPU dependencies ~2–3 GB, CUDA torch adds 2–3 GB, the index grows with the library); GPU optional (CUDA with 4 GB+ VRAM, 8 GB nicer)
 
-```bash
-pip install pymupdf faiss-cpu sentence-transformers
-```
+The installer can use DSH's bundled Python and build a private venv, so a machine with **no system
+Python** is supported. GPU is used when a working CUDA device is present; device failures fall back
+to CPU instead of aborting.
 
-The plugin **auto-checks these Python dependencies at startup** and reports the complete missing list.
+`quick` only needs the embedding model (~95 MB); `deep` loads the reranker (~1.1 GB). The first
+install needs the network; after the models are downloaded, retrieval works offline.
 
-**GPU or CPU?** Both retrieval and ingestion use the same embedding model, and a CUDA build of torch is used automatically whenever a working GPU is present (`KB_DEVICE=auto`, the default — no configuration needed). On first use the engine runs a tiny probe on the device; if the device cannot actually compute, everything falls back to CPU and the reason is reported in `kb_stats.device`. Batch sizes follow the device and available VRAM (`KB_EMBED_BATCH` / `KB_RERANK_BATCH` override them), but raising them does **not** speed up small models — measured throughput is flat from 32 to 256. Expect CPU-only machines to be roughly 4× slower on the embedding step; PDF parsing is CPU-bound either way.
-By default it prints the module and the corresponding `pip install` command to the host log (it does
-not auto-install and does not block plugin loading). Set `KB_AUTO_PIP=1` to let it pip-install the
-missing packages itself (fixed argv, PyPI — or `PIP_INDEX_URL` if configured); if deps are missing
-and not auto-installed, tool calls return an actionable error with the exact fix instead of an
-opaque engine crash.
+---
 
-The embedding model `BAAI/bge-small-zh-v1.5` and reranker `BAAI/bge-reranker-base` download automatically on first use
-(local HF cache; on restricted networks set `HF_ENDPOINT=https://hf-mirror.com`).
+## Tools (15)
 
-- Peer dependencies: `@deepseek-ai/cordis` ^4, `@deepseek-ai/dsh-tools` (host tool registration API).
+| Tool | Purpose |
+|---|---|
+| `kb_ingest` | Ingest files or folders (PDF/TXT/MD/DOCX). Incremental skip, dedup, section chunking, vectorisation; `metadata_only` / `rebuild` / `budget_s` |
+| `kb_status` | Poll a background job: progress while `running`, totals when `done` |
+| `kb_zotero` | Migrate a local Zotero library, including PDF attachments |
+| `kb_queue` | Background download queue (DSH only): `add` returns immediately, `run` drains a batch and optionally ingests it, `status` shows counts — keeps a long download off the main turn |
+| `kb_search` | Hybrid retrieval returning passages with title, authors, year, journal, DOI, section, page and figures |
+| `kb_rag` | Evidence-based answering with numbered citations; optional HTML answer page |
+| `kb_verify` | Check claims: `matched` / `author_claim` / `mismatch` / `not_found`, with the deciding sentence |
+| `kb_figures` | Fetch or backfill a document's figures; each item carries a ready `md` line |
+| `kb_scope` | Query scope, strict mode and retrieval depth (DSH) |
+| `kb_library` | Organise the library's PDFs into a field/subfield folder tree (`<target>/<field>/<subfield>/Author Year - Title.pdf`) plus a searchable `catalog.html`, an Excel-friendly `index.csv` and a `README.md`. Hard links by default, so no extra space; `action=plan` previews and `stats` shows the field distribution. Classification is offline (metadata + body keywords); anything it cannot decide goes to `00-uncategorized` |
+| `kb_stats` | Document, chunk and vector counts, recent ingests, model cache, stale docs, figure counts |
+| `kb_dedup` | Remove duplicate documents, keeping the earliest |
+| `kb_clear` | Wipe all documents and indexes (`confirm: true`) |
+| `kb_fetch` | Download a PDF by DOI or arXiv ID (publisher first, open-access fallback). The result carries a structured `browser_channel` (`not_started` / `disabled` / `failed` / `skipped_budget` / `ok`) telling you what the browser fallback actually did |
+| `kb_web` | Keyword search across Crossref / OpenAlex / arXiv: matching papers with DOI, abstract and an OA PDF link (find, do not download) |
 
-## Usage Examples
+The MCP server exposes the same set minus `kb_queue` and `kb_scope`, plus the diagnostic `kb_mcp_status` (14 tools).
 
-1. Ingest: `kb_ingest(paths=["papers/", "notes.md"])` — a batch above `KB_ASYNC_THRESHOLD` returns a `job_id` instead of blocking, so follow it with `kb_status(job_id="...")` until the status is `done`
-2. Zotero: `kb_zotero(dry_run=true)` to preview, then drop dry_run for the real migration
-3. Search: `kb_search(query="graphene domain coalescence during CVD growth on copper", top_k=5, filters={year: ">=2018"})`
-4. QA: `kb_rag(query="How is layer thickness determined from the Raman 2D peak?", strict=true)`
-5. Scope: `kb_scope(scope="both")`; see what's in the library: `kb_stats()`
+---
 
-Data persists in the session workspace `/.kb` by default; every tool accepts `kb_root` to override.
+## Performance at a glance
 
-## Notes
+Measured on Windows, CPU inference, a 248-document / 20,760-chunk library:
 
-- This is a Host-side static plugin (all tools run server-side) and **deliberately ships no browser UI / management panel**: every operation and inspection happens through conversation and tool returns (search results render with clickable DOI links) — a positioning choice, not a gap.
-- The engine runs as a resident subprocess via the bundled `kb_engine.py` (JSON-lines protocol) and exits when the session ends.
-- On restricted networks (no HF / pip access), prepare the model cache and Python dependencies beforehand.
+| | |
+|---|---|
+| `quick` query, warm | **0.33–0.38 s** |
+| `deep` query, warm | **1.4–1.9 s** |
+| Re-ingest unchanged folder | **2.17 s** (about 40× faster) |
+| First model download | **107.7 s / 1.15 GiB** (mirror) |
 
-## Security
+The full table, tool parameters, retrieval math and environment variables are in the technical
+appendix:
+[docs/TECHNICAL.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/TECHNICAL.md).
 
-See [SECURITY.md](SECURITY.md) for the complete execution model: what the plugin spawns, reads, writes,
-and downloads — and why automated scanners flag process-spawning plugins as "shell".
+---
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [INSTALL.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/INSTALL.md) | Install guide, DSH-only machines, models, mirrors, copy-paste prompt |
+| [ARCHITECTURE.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/ARCHITECTURE.md) | One-page architecture, code map, four flows, data model |
+| [TECHNICAL.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/TECHNICAL.md) | Technical appendix: versions, commands, parameters, env vars, performance, limits |
+| [OUTPUT-FORMAT.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/OUTPUT-FORMAT.md) | Output and citation conventions |
+| [CODEX.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/CODEX.md) / [AGENTS.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/AGENTS.md) | Codex / Claude Code / plain-MCP |
+| [CHANGELOG.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/CHANGELOG.md) | Release history |
+| [SECURITY.md](SECURITY.md) | Execution model and boundaries |
+
+---
+
+## Keywords
+
+local literature RAG, private RAG, offline RAG, chat with PDFs, Zotero AI search, PDF knowledge base,
+paper question answering, citation-grounded answers, page-level citations, DOI citations, literature
+review tool, research assistant, MCP server for papers, DeepSeek Harness plugin, Codex MCP, Claude
+Code MCP, local embeddings, bge-small, bge-reranker, SQLite vector search, figure
+extraction, citation verification, academic research tool.
 
 ## License
 
-MIT
+MIT. The `BAAI/bge-*` models are downloaded at runtime and remain under their own licences.

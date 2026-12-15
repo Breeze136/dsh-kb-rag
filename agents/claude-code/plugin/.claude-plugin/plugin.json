@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "kb-rag",
+  "description": "在本地 PDF / Zotero 文献库里检索并带 DOI 引用作答；写关键数字前用 kb_verify 核对原文是实测还是作者推断。检索、嵌入、精排全部在本机完成。",
+  "version": "1.7.0",
+  "author": {
+    "name": "Breeze136",
+    "url": "https://github.com/Breeze136"
+  },
+  "homepage": "https://github.com/Breeze136/dsh-kb-rag",
+  "repository": "https://github.com/Breeze136/dsh-kb-rag",
+  "license": "MIT",
+  "keywords": [
+    "kb-rag",
+    "rag",
+    "knowledge-base",
+    "literature",
+    "papers",
+    "zotero",
+    "pdf",
+    "sqlite",
+    "citation",
+    "doi",
+    "mcp"
+  ],
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json"
+}

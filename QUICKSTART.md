@@ -1,112 +1,105 @@
-# QUICKSTART — 五分钟上手（v1.6.7）
+# QUICKSTART — 五分钟上手（v1.7.0）
 
-本页是 **DSH 插件形态** 的 5 分钟路线：装依赖 → 建库 → 检索 → 常见坑。想用 MCP（Claude Desktop / Kimi / Cursor 等桌面 agent）？直接看 [mcp-server/README.md](mcp-server/README.md)。
+本页是 **DSH 桌面端** 的五分钟路线：装依赖 → 建库 → 检索 → 常见坑。想用 MCP（Claude Desktop / Kimi 等桌面 agent）？看 [mcp-server/README.md](mcp-server/README.md)。
 
-> 前置：Node.js ≥ 18；DSH 已装好且能启动（`dsh web` 启动对应的 profile 名就是 `web`）。Python 依赖由安装器自动处理；手动路线见文末。首次使用会联网下载模型（`BAAI/bge-small-zh-v1.5` + `bge-reranker-base`）到本地 HF 缓存。
+> 前置：DSH 桌面端 0.2 及以上。首次使用会在后台下载模型（`BAAI/bge-small-zh-v1.5` + `bge-reranker-base`）到本地 HF 缓存，
+> 进度显示在**会话头部「后台任务」面板**，入库进度还直接画在**工具卡片**上（都是 1.7.0 起）；
+> 下载期间聊天不阻塞，检索会自动降级成关键词。
+>
+> 版本说明：npm 上此前只发过 1.6.8；**1.7.0 是下一个发布版**，把 1.6.8 之后的四批活（证据层 / 插图与引用块 / 实时进度 / 安装整理）一次发全。以 [docs/INSTALL.md](docs/INSTALL.md) 为准。
 
-## 第 1 分钟 · 一键安装（推荐）
+## 第 1 分钟 · 安装
 
-> **Windows、完全不写代码？** 走配套的一键安装器：到
-> [dsh-oneclick 发行页](https://github.com/Breeze136/dsh-oneclick/releases/latest) 下载 zip，
-> **完整解压**后双击 `install.cmd`。Node.js、官方 DSH 命令行工具、桌面快捷方式它都会装好；
-> 中途问一句要不要知识库，回车即装，Python 依赖与约 1.2 GB 检索模型一并处理。
-> 只适用于 Windows；第三方脚本，非 DeepSeek 官方发布。
+1. 打开 **设置 → 插件**。
+2. 搜索 `kb-rag`（包名 `dsh-kb-rag`），选 **1.7.0** 安装。
+3. 重启 DSH，新建会话。
 
-**方式 A · npx 一行（最快，已装 Node 即可，直接复制）**：
+桌面端需要 0.2 及以上；1.6.7 及更早会被兼容检查拒绝（peer 只到 `@deepseek-ai/dsh-tools@0.1.x`）。已经在用旧版的，先在面板卸载，重启后再装 1.7.0（装了 1.6.7 的步骤相同，只是多跨几个版本）。
 
-```bash
-npx dsh-kb-rag-install
-```
+完整安装说明（只有 DSH、没有系统 Python 的机器、镜像、验证、排错）见 [docs/INSTALL.md](docs/INSTALL.md)；不想自己敲命令的，把该文件里的**懒人提示词**整段贴给 DSH，点一次同意即可。
 
-> 安装器一条命令自动完成全链：Python 依赖 → 引擎冒烟测试 → Node/pnpm 检查（缺 pnpm 自动装，失败回退 corepack）→ `dsh plugin add` 安装激活（profile 未指定时自动检测 `~/.dsh/profiles/`，只有一个直接用）→ 模型预下载（直连失败自动切 hf-mirror.com 镜像重试）。不想预下载模型加 `--no-models`；指定 profile 加 `--profile web`；先演练加 `--dry-run`。（Windows 下参数自动翻译，全平台通用。）
+### 用 Codex 而不是 DSH？
 
-> 兼容旧写法（等价）：`npx --yes --package dsh-kb-rag -c "dsh-kb-rag-install"`。
-
-**方式 B · 下载仓库后运行脚本**：
+一条命令，不用手改 `config.toml`：
 
 ```bash
-git clone https://github.com/Breeze136/dsh-kb-rag.git
-cd dsh-kb-rag
-
-# Windows（双击 install.cmd 或）：
-powershell -NoProfile -ExecutionPolicy Bypass -File npm-package\scripts\install.ps1
-# macOS / Linux / Git Bash：
-./npm-package/scripts/install.sh
+npx dsh-kb-rag install --agent codex     # 依赖 → 冒烟 → 插件落盘 → 市场注册 → 校验
+npx dsh-kb-rag install --agent codex --doctor
 ```
 
-常用参数（两种脚本等价）：`--profile <name>` 指定 DSH profile；`--mirror <url>` 走 pip 镜像；`--models` 顺带预下载模型；`--with-docx` 装可选的 DOCX 原生解析；`--dry-run` 只演练。受限网络示例：
+装完 Codex 里就有 13 个 `kb_*` 工具和 `/kb` 同款技能说明。详见 [docs/CODEX.md](docs/CODEX.md)。
+
+### 从 DSH web 迁过来
+
+web profile 不再是受支持的安装目标。装 DSH 桌面端，按上面装插件；知识库（`.kb`）留在原处不动。桌面端要打开同一个项目文件夹，或者调用时用 `kb_root` 指向旧路径。把 web profile 里的旧副本删掉：
 
 ```bash
-./npm-package/scripts/install.sh --profile myprofile --models --mirror https://pypi.tuna.tsinghua.edu.cn/simple
-export HF_ENDPOINT=https://hf-mirror.com   # 模型镜像（Windows: set 或 $env:HF_ENDPOINT）
+dsh plugin --profile web remove dsh-kb-rag
 ```
 
-**方式 C · 已有 dsh CLI**：`dsh plugin --profile web add dsh-kb-rag`（需 pnpm on PATH；Python 依赖设 `KB_AUTO_PIP=1` 重启后由插件自动装）。
+完整迁移说明：[docs/MIGRATION-1.6.8.md](docs/MIGRATION-1.6.8.md)。
 
-装完**重启 DSH、开新会话**（工具在会话创建时注入），跳到「第 2 分钟 · 建库」。
+### 升级
 
-### 升级到最新版
+面板里卸载旧版 → 重启 DSH → 安装 1.7.0。不要在同一 profile 里执行 `npm install dsh-kb-rag`：npm 与 pnpm 的目录布局会打架。
 
-DSH 的 profile 是 **pnpm 工作区**，升级走 dsh 命令（它会用 pnpm 保持锁文件一致）：
+从 1.6.8 升上来：库结构 v4 → **v5**（新增 `figures` 表，纯加法，打开旧库时自动迁移，**不需要重灌**）；`PARSER_REV` 仍是 5，引擎 `VERSION` 是 3.7.0（换了 `indexed_with` 的只会提示陈旧，`kb_ingest` 重跑即回填）。老库的插图用 `kb_figures({all: true})` 补一次，或下次入库同一批 PDF 时顺手抽。库结构一次到 v5，没有分步升级这回事。细节见 [docs/UPGRADE-1.7.0.md](docs/UPGRADE-1.7.0.md)（本版唯一的升级文档）。
 
-```bash
-dsh plugin --profile web add dsh-kb-rag          # 升到 latest（推荐）
-dsh plugin --profile web add dsh-kb-rag@1.6.7    # 或钉版本
-```
+### 手工部署（不装插件）
 
-或重跑安装器（等价，顺带校准 Python 依赖与模型缓存）：
-
-```bash
-npm cache clean --force   # 清掉 latest 元数据缓存（避免拉到旧版）
-npx dsh-kb-rag-install
-```
-
-> 注意：不要在 profile 目录中执行 `npm install dsh-kb-rag`——那会铺出 npm 布局的 `node_modules`，与 pnpm 的符号链接结构/锁文件冲突。`npm install` 只适用于完全手动、不经 `dsh plugin` 管理的部署。
-
-升级完同样要重启 DSH、开新会话；旧 `.kb` 库 schema 自动迁移（`PRAGMA user_version` 门控，见 `docs/MIGRATION.md`）。注意 v1.6.x 的**页码锚点与上标角标是对旧数据 `force` 重入库后才有**（迁移只加列，不回填解析结果）。
+1. 放引擎与下载器：把 `kb_engine.py` 和 `scripts/doi_pdf.mjs` **一起**放进工作区（引擎只在 `kb_engine.py` 同级的 `scripts/`、`tools/` 或同级目录里找 `doi_pdf.mjs`）。
+2. 为什么必须成对：漏掉 `doi_pdf.mjs` **不会报错**，只会静默退化成内置 Python 兜底——裸 arXiv ID 直接失败、文件名丢标题、反爬处理与候选源都变弱。装 DSH 插件或用 Codex 一键装（`npx dsh-kb-rag install --agent codex`）的话不用管这一步，物化时会自动带上。
 
 ## 第 2 分钟 · 建库
 
-- **文件夹/文件入库**：说"把 `D:/papers` 文件夹入库" → `kb_ingest(paths=[...])`。已入库且内容未变的文件自动跳过；同一内容（sha256 相同）在其他路径已入库的标记 duplicate 跳过——重复跑是增量同步，安全。
-- **Zotero 迁移**：说"同步 Zotero" → `kb_zotero()`（自动定位 zotero.sqlite，带 PDF 附件的条目逐篇入库）。想先看会迁哪些：`kb_zotero(dry_run=true)`。附件文件缺失的条目标 `missing` 跳过（正常）。
-- **按标识符补库（可选）**：`kb_fetch` 按 DOI / arXiv ID 下载 PDF（优先出版商正式版：校园网/机构订阅网络下可直接下订阅版；无权限时回退开放获取），下载后把 PDF 拖进 Zotero 或直接让 `kb_ingest` 入库。
+- **文件/文件夹**：说“把 `papers/` 入库” → `kb_ingest(paths=[...])`。内容未变的文件自动跳过；同一内容（sha256 相同）在其他路径已入库的标记 duplicate。
+- **Zotero**：说“同步 Zotero” → `kb_zotero()`，自动定位 `zotero.sqlite`，带 PDF 附件的条目逐篇入库。先看会迁哪些：`kb_zotero(dry_run=true)`。附件本体缺失的条目标 `missing` 跳过。
+- **按标识符补库**：`kb_fetch` 按 DOI / arXiv ID 下载 PDF，优先出版商正式版（校园网/机构订阅网络可直接下订阅版），失败回退开放获取；下载后拖进 Zotero 或直接 `kb_ingest`。
+  - **跳过机制**：确认拿不到的条目（付费墙无 OA / 被反爬拦）会记进 `<下载目录>/.fetch-skips.json`，
+    下次直接标 `skipped` 不再白花几分钟；换网络/登录后想重试，传 `retry_skipped: true`（或设 `KB_FETCH_RETRY_SKIPPED=1`）。
+  - **浏览器兜底**：纯 HTTP 被 Cloudflare/403 拦时，会自动开一个真实 Edge（持久 profile）过验证并取 PDF；
+    带勾选框的验证由脚本用真实鼠标事件点（`KB_BROWSER_AUTOCLICK=0` 可关），脚本点不动的会留窗口给人点（`needs_human`）。
+- **大批量**：待处理文件超过 25 个时自动转后台，返回 `job_id`，用 `kb_status` 轮询到 `done`。宿主超时不会中断。
 
 ## 第 3 分钟 · 检索与问答
 
-1. 首次检索会自动弹出**查询范围**选择（封闭库 / 库+全网 / 仅全网）与**检索深度**选择（快速检索 / 深度检索，默认推荐深度），也可随时 `kb_scope` 切换；"严格只按库内回答"= 严格模式。
-2. 提问："石墨烯是怎么用化学气相沉积合成的？" → `kb_rag`（默认深度检索：精排 + 引文关联 + 相关文献，Top-3 证据，自动带编号引用 + 可点击 DOI）。
-3. 找片段："搜 graphene CVD on copper" → `kb_search`（默认快速检索：混合召回直出，跳过精排/引文扩展，亚秒级；要完整链路传 `depth="deep"`）。
-4. 命中带页码时渲染为「§章节 · p.N」——库里有 Zotero 来源的 PDF，可直接 `zotero://open-pdf?page=N` 一键跳页。
-5. 证据下方 `↳ 引文补充`：该证据参考文献里**已在库内**的条目标 `[库内]`（可继续检索/引用），库外的给出补库线索。
+1. 首次检索会问一次**查询范围**（封闭库 / 库+全网 / 仅全网）与**检索深度**（快速 / 深度）。随时可用 `kb_scope` 或 `/kb` 改。
+2. 提问：“石墨烯是怎么用化学气相沉积合成的？” → `kb_rag`。默认 `quick`，只基于少量证据直接回答；要精排、引文关联与相关文献，传 `depth: "deep"` 或先 `/kb deep`。
+3. 找片段：“搜 graphene CVD on copper” → `kb_search`，默认 `quick`，亚秒级；`deep` 走完整链路。
+4. 命中带页码时渲染为「§章节 · p.N」，Zotero 来源的 PDF 可直接跳页。
+5. 证据下方 `↳ 引文补充`：参考文献里已在库内的条目标 `[库内]`，库外的给出补库线索。
+6. 证据块自带 `❝ 原句`（整句逐字）与 `↳ 定位`（`标题 · 年份 · §章节 · seq=N`）。`[数值]` / `[推断性措辞]` / `[邻近句推断]` 三个标记提醒你这句话能不能当实测引用——**数字只从原句里抄**。
+7. 正文里的文献引注是**引用块**：`> **[n]** ❝ 逐字原句（§章节 · p.页码）`，句末用上标 `¹ ² ³`；回答末尾自动带 `## 参考文献`（一条一行：作者. 题目. *刊名*, 年份. DOI；条目之间空一行，原句上下文只留在引用块里）。编号与工具返回的 evidence 下标一一对应。
+8. 要把数字写进结论前，先 `kb_verify(claims=[...])`：`matched` 才是原句里有这个数，`author_claim` 说明是作者表态，`mismatch` / `not_found` 表示库里没有。
+9. 想要一份能发出去的成品：说“做个对比表 / 出一份报告” → `kb_rag(answer={...})` 生成自包含 HTML，页脚有检索与渲染耗时。
 
 ## 第 4 分钟 · 常用操作
 
 | 需求 | 说法 |
 |---|---|
-| 切换范围 | "切到知识库+全网"（kb_scope） |
-| 严格模式 | "严格只按库内回答" |
-| 检索深度 | "用快速检索" / "用深度检索"（kb_scope 的 depth 参数，会话级生效） |
-| 大库入库 | DSH 侧是同步长任务（工具时限 30 分钟）；MCP 侧待处理文件数超过 25 自动转后台作业，用 `kb_status` 轮询 |
-| 增量同步 | 重复 kb_ingest / kb_zotero（自动跳过） |
-| 清理重复 | "去重"（kb_dedup） |
-| 清空重建 | "清空知识库"（kb_clear，需确认） |
-| 看清单 | "看看库里有什么"（kb_stats） |
+| 切换范围 | “切到知识库+全网”（`kb_scope`） |
+| 严格模式 | “严格只按库内回答” |
+| 检索深度 | “用快速检索” / “用深度检索”，或 `/kb quick` / `/kb deep` |
+| 答案模板 | `/kb format compare`（或 review / numeric / timeline …） |
+| 大库入库 | 超过 25 个待处理文件自动转后台，`kb_status` 轮询 |
+| 增量同步 | 重复 `kb_ingest` / `kb_zotero`，自动跳过 |
+| 清理重复 | “去重”（`kb_dedup`） |
+| 清空重建 | “清空知识库”（`kb_clear`，需确认） |
+| 看清单 | “看看库里有什么”（`kb_stats`，含模型缓存状态） |
+| 看插图 | `kb_figures({doc: <id>})`；返回的 `md` 直接贴进回复，`all: true` 全库补图 |
 
 ## 第 5 分钟 · 常见坑
 
-- **装完工具不出现**：工具在会话创建时注入 → 重启 DSH 并开**新**会话
-- **npx E404**：老版本坑（包名与 bin 名不一致），`npx dsh-kb-rag-install` 已修复；若 npm 缓存了旧元数据，先 `npm cache clean --force`
-- **首次检索慢（约 15s）**：模型加载（守护进程只加载一次，之后亚秒级）
-- **工具报"缺少 Python 依赖"**：按工具返回里的命令 `python -m pip install <缺的包>`；或设 `KB_AUTO_PIP=1` 重启 DSH 自动装；或重跑一键安装（幂等，可反复跑）
-- **旧数据没有页码**：页码锚点是 schema v3 起的字段，旧行页码为 NULL、自动降级；`kb_ingest(force=true)` 重入库后恢复
-- **Zotero 报 missing**：附件文件本体缺失（未下载），正常跳过，不尝试联网下载
-- **工具输出不是卡片**：部分界面不渲染自定义卡片，不影响使用——靠答复中的 DOI 链接与文件名点击
+- **装完工具不出现**：工具在会话创建时注入 → 重启 DSH 并开**新**会话。
+- **新会话里 `/kb` 不显示**：命令列表还没刷新，先随便发一条消息，再输入 `/kb`；工具调用本身不受影响。
+- **插件面板装不上**：1.6.7 及更早的 peer 范围与 0.2 不兼容，装 1.7.0；已在用旧版的先卸载再装。确认 `node_modules/dsh-kb-rag/package.json` 的版本是 1.7.0。没系统 Python 的机器先把 [docs/INSTALL.md](docs/INSTALL.md) 的 DSH 自举段走一遍。
+- **卡片上没有进度条**：当前会话的 agent preset 必须挂 `jobs` 服务（桌面端默认挂）；没挂时退回「已等待 Ns」计时器，入库本身照常，只是会话头部也看不到后台任务。
+- **首次检索慢（约 10–15 秒）**：模型加载；守护进程只加载一次，之后热态 `quick` 0.3 s 左右、`deep` 1.5 s 左右。看 `kb_stats` 的 `models` 判断是没下载还是没加载。
+- **下载被封（Cloudflare / 403 / “需真实浏览器”）**：反爬是**会话级**的。在浏览器里正常打开一次该期刊站点（需要时过一下验证/登录），把该站的 Cookie 导出成 Netscape cookies.txt（或 JSON 数组），设 `KB_FETCH_COOKIE_FILE=<文件>`；也可以直接 `KB_FETCH_COOKIE="cf_clearance=…; AWSALB=…"`。引擎启动的 Node 下载器会把这份会话带上（`KB_FETCH_DEBUG=1` 可看到每次请求的 cookie 条数/Referer）。
+- **模型下载卡住（最常见）**：设 `HF_ENDPOINT=https://hf-mirror.com` 与 `KB_HF_MIRROR_FIRST=1`，或按安装段的命令预下载；`HF_HUB_DOWNLOAD_TIMEOUT` 默认 600 秒。
+- **工具报缺少 Python 依赖**：按返回里的命令装，或设 `KB_AUTO_PIP=1`。
+- **旧数据没有页码**：页码锚点是 schema v3 起的字段，旧行降级到章节；`kb_ingest(force=true)` 重入库后恢复。
+- **Zotero 报 missing**：附件本体缺失，正常跳过，不联网下载。
+- **工具输出不是卡片**：部分界面不渲染自定义卡片，不影响功能；用答复里的 DOI 链接与文件名。
 
-## 手动路线（可选，老式动态插件）
-
-不想跑脚本/命令、或环境受限时：
-
-1. **环境**：Python 3.9+（建议 3.10+）＋ `pip install PyMuPDF faiss-cpu sentence-transformers numpy`；可选 `python-docx`（DOCX 原生解析，缺失时引擎自动回退 zip+regex 提取）
-2. **放引擎**：把 `kb_engine.py` 复制到你的 DSH 会话工作区根目录（插件按会话工作区自动定位）；**再把 `tools/doi_pdf.mjs` 复制成 `<工作区>/scripts/doi_pdf.mjs`** —— 引擎只在**自己所在目录**旁找这个下载器（`scripts/` → `tools/` → 同级），漏了它不会报错，而是**静默退化**成内置的 Python 下载兜底：裸 arXiv ID 会直接下载失败、文件名也会丢掉标题
-3. **加载插件**：在 DSH 会话中 `cordis_define`：`code.host` ← `plugin/host.js` 内容、`code.client` ← `plugin/client.js` 内容，再 `cordis_run` 激活（客户端半首次需审批）；或直接说"加载 kb-rag 插件，代码在工作区 kb-rag/plugin/ 下"让模型代劳
-4. 然后照常走第 3、4 分钟的流程
+按具体报错查处理：[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。提问前带上 DSH 版本、插件版本、系统、完整报错和 `kb_stats` 输出；不要贴 `.npmrc` 或 token。

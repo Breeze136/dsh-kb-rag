@@ -5,7 +5,7 @@
 //      `import "@deepseek-ai/dsh-tools"` 能解析。优先用真实 DSH 安装（能发现 API 漂移），
 //      找不到就写一个最小 stub（defineTool = 原样返回），保证测试不依赖本机是否装了 DSH。
 //   2) 提供 stub ctx（tools/commands/effect/get/timeout）与 report()，把断言按约定格式输出。
-import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -16,6 +16,26 @@ const DSH_TOOLS_CANDIDATES = [
   join(process.env.APPDATA || '', 'npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-tools'),
   join(process.env.APPDATA || '', 'dsh-desktop/harness/profiles/node_modules/@deepseek-ai/dsh-tools'),
 ].filter(Boolean);
+
+/** 候选目录是不是一个"能 import 的包"：光有目录不算。
+ *  2026-12-07 踩到：全局安装里出现一个**空的** dsh-tools 目录（0 个文件、无 package.json），
+ *  existsSync 判真 → junction 指向它 → `import "--dsh-tools/index.js"` 报 ERR_MODULE_NOT_FOUND，
+ *  整份 plugin_harness 直接 exit 1（而真实可用的是下一个候选）。判据收紧为：有 package.json，
+ *  且 exports 声明了 "." 或 main 指向的文件真实存在。 */
+function isLoadablePkg(dir) {
+  const pj = join(dir, 'package.json');
+  if (!existsSync(pj)) return false;
+  try {
+    const meta = JSON.parse(readFileSync(pj, 'utf8'));
+    const ex = meta.exports;
+    if (typeof ex === 'string') return true;
+    if (ex && typeof ex === 'object' && ex['.']) return true;
+    const main = typeof meta.main === 'string' ? meta.main : 'index.js';
+    return existsSync(join(dir, main));
+  } catch {
+    return false;
+  }
+}
 
 /** 在 sandbox 里准备插件包目录，返回 { dir, toolsMode }。 */
 export function preparePkg(sandbox) {
@@ -31,11 +51,13 @@ export function preparePkg(sandbox) {
   const scopeDir = join(pkgDir, 'node_modules', '@deepseek-ai');
   mkdirSync(scopeDir, { recursive: true });
   const link = join(scopeDir, 'dsh-tools');
-  const real = DSH_TOOLS_CANDIDATES.find((p) => existsSync(p));
+  // 沙箱可复用（同一个 sandbox 路径会被下一轮重新 prepare）：先拆掉上一轮留下的链接/stub。
+  // 否则 existsSync(link) 为真，会被误判成“已链到真包”—— 实际加载的是 stub，
+  // 结果是 11 条假的“两半定义漂移”（2026-11-29 踩到：stub 缓存目录污染了后续每一轮）。
+  rmSync(link, { recursive: true, force: true });
+  const real = DSH_TOOLS_CANDIDATES.find(isLoadablePkg);
   if (real) {
-    if (!existsSync(link)) {
-      try { symlinkSync(real, link, 'junction'); } catch { /* 失败则落回 stub */ }
-    }
+    try { symlinkSync(real, link, 'junction'); } catch { /* 失败则落回 stub */ }
     if (existsSync(link)) return { dir: pkgDir, toolsMode: 'real:' + real };
   }
   // stub：defineTool 原样返回（本套件只验证插件自身的注册/渲染/命令逻辑）
@@ -55,9 +77,12 @@ export function makeCtx(opts = {}) {
   const commands = [];
   const registry = opts.commands === false ? undefined : { register(c) { commands.push(c); return () => {}; } };
   const services = {
-    subprocess: { resolveExecutable: async () => 'python', spawn() { throw new Error('stub: no engine'); } },
+    subprocess: opts.subprocess || { resolveExecutable: async () => 'python', spawn() { throw new Error('stub: no engine'); } },
     sandboxPolicy: {},
     commands: registry,
+    // 可选服务：不传就是"没有"（与真实宿主里 preset 未挂载时一致）。
+    ...(opts.jobs !== undefined ? { jobs: opts.jobs } : {}),
+    ...(opts.fs !== undefined ? { fs: opts.fs } : {}),
   };
   const ctx = {
     get: (n) => services[n],
@@ -102,10 +127,17 @@ export async function hostHarness() {
   return { defineTool: (spec) => spec, registerTool: (ctx, tool) => ctx.tools.register(tool), mode: 'stub', tried };
 }
 
-/** 把 plugin/host.js 当函数体求值：沙箱里 harness 是全局注入的，这里用形参替代。
- *  返回插件对象（{ name, inject, apply }）。 */
+/** 加载宿主半边实现。
+ *  动态半边（plugin/host.js）已于 2026-12-06 退役：那里现在只剩一个空壳 `export {}`。
+ *  退役后统一用 npm 包的 cordis 插件（npm-package/lib/index.js，export { apply, inject, name }）。 */
 export async function loadHostPlugin(harness) {
-  const body = readFileSync(join(REPO, 'plugin', 'host.js'), 'utf8');
+  const dynamicPath = join(REPO, 'plugin', 'host.js');
+  const body = readFileSync(dynamicPath, 'utf8');
+  const retired = /动态半边已退役/.test(body);
+  if (retired) {
+    const mod = await import(pathToFileURL(join(REPO, 'npm-package', 'lib', 'index.js')).href);
+    return { name: mod.name || 'kb-rag', inject: mod.inject || [], apply: mod.apply, __retiredDynamicHalf: true };
+  }
   return new Function('harness', body)(harness);
 }
 

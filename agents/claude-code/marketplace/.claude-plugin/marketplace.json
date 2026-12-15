@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "dsh-kb-rag",
+  "owner": {
+    "name": "Breeze136",
+    "url": "https://github.com/Breeze136/dsh-kb-rag"
+  },
+  "description": "kb-rag 本地文献知识库的 Claude Code 插件市场。插件项 kb-rag 的 source 指向本市场目录下的 ./plugins/kb-rag，那是安装器物化时生成的位置（由 agents/lib/materialize.mjs 把 agents/claude-code/plugin/ 整个目录拷过去并替换 .mcp.json 里的 {{PYTHON}} / {{FORMAT}} / {{KB_ROOT}}），仓库里没有这个目录是正常的。",
+  "plugins": [
+    {
+      "name": "kb-rag",
+      "source": "./plugins/kb-rag",
+      "description": "在本地 PDF / Zotero 文献库里检索并带 DOI 引用作答，附数字核对与入库工具。",
+      "license": "MIT",
+      "keywords": ["rag", "knowledge-base", "literature", "zotero", "pdf", "mcp"]
+    }
+  ]
+}

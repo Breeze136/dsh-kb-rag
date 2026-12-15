@@ -55,9 +55,9 @@ def run(ctx):
          1.0),
         ("Raman spectroscopy of graphene: the 2D band tracks the layer number across the wafer.",
          1.5),
-        ("Conductive domain walls in ferroelectric thin films probed by atomic force microscopy.",
+        ("Graphene transfer onto flexible polymer substrates with a sacrificial layer.",
          1.2),
-        ("Magnon confinement in an antiferromagnetic oxide heterostructure studied by scattering.",
+        ("Electron-beam lithography of graphene nanoribbons studied by transport measurements.",
          1.0),
         ("Copper foil annealing in hydrogen before graphene growth controls the nucleation density.",
          1.2),
@@ -66,7 +66,7 @@ def run(ctx):
     ]
     rows = [{"text": t, "weight": w} for t, w in corpus]
 
-    for query in ("graphene copper coalescence", "domain wall ferroelectric",
+    for query in ("graphene copper coalescence", "graphene transfer polymer",
                   "Raman layer number", "石墨烯 拉曼"):
         exp, exp_bt = oracle_rank(rows, query, k.extract_terms)
         got, got_bt, err = k.keyword_ranking(rows, query)
@@ -75,15 +75,20 @@ def run(ctx):
         ctx.check("best_term 与 oracle 一致：%s" % query, exp_bt == got_bt)
 
     # 缓存的 lowered/avgdl 不得改变结果（同一 ckey 连跑两次）
-    again, _, _ = k.keyword_ranking(rows, "graphene copper coalescence", ("test",))
-    base, _, _ = k.keyword_ranking(rows, "graphene copper coalescence")
+    again, _, _ = k.keyword_ranking(rows, "graphene transfer polymer", ("test",))
+    base, _, _ = k.keyword_ranking(rows, "graphene transfer polymer")
     ctx.check("BM25 缓存不改变结果（第二次调用逐位一致）", again == base)
 
     # 确定性：重复调用完全一致
-    a, _, _ = k.keyword_ranking(rows, "domain wall ferroelectric")
-    b, _, _ = k.keyword_ranking(rows, "domain wall ferroelectric")
+    a, _, _ = k.keyword_ranking(rows, "graphene transfer polymer")
+    b, _, _ = k.keyword_ranking(rows, "graphene transfer polymer")
     ctx.check("BM25 确定性（重复调用一致）", a == b)
 
-    # 空 query：明确给出原因而不是静默返回空
-    empty, note, _ = k.keyword_ranking(rows, "the of and")
+    # 空 query：明确给出原因而不是静默返回空。
+    # 2026-11-29：契约回到 (ranked, best_term, note) —— 中间位必须是逐行术语表；
+    # 旧实现把说明字符串放在那里，会让 `best_term[i]`（i≥len）抛 IndexError。
+    empty, best_terms, note = k.keyword_ranking(rows, "the of and")
     ctx.check("无法解析关键词时返回说明", empty == [] and isinstance(note, str) and note, note)
+    ctx.check("无法解析关键词时 best_term 是逐行术语表（不是说明文本）",
+              isinstance(best_terms, list) and len(best_terms) == len(rows)
+              and all(x is None for x in best_terms), str(best_terms)[:80])

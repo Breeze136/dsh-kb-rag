@@ -27,16 +27,27 @@ TESTS = REPO / "tests"
 # ----------------------------------------------------------------- 仓库不被改动
 
 def repo_snapshot():
-    """仓库工作树快照：tracked 文件的内容哈希（忽略 _reports/_sandbox 这类运行产物）。"""
-    try:
-        p = subprocess.run(["git", "-C", str(REPO), "ls-files"], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=60)
-        files = [f for f in p.stdout.splitlines() if f.strip()]
-    except Exception:                                             # noqa: BLE001
-        files = []
+    """仓库工作树快照：内容哈希，覆盖 **tracked 文件 + 未忽略的未跟踪文件**。
+
+    为什么两种都要：tracked 只覆盖已入库的路径，而这个仓库长期处于"新文件还没 git add"的
+    状态（1.7.0 整合轮就有 134 个未跟踪的新文件：`agents/**`、`docs/*.md`、`scripts/lib/**`、
+    本轮新增的几个 suite）。只比 tracked 的话，测试（或任何并发写）改了 `scripts/lib/kbrag-common.ps1`
+    这类关键文件也**不会**被守住 —— 而这正是"跑测试把安装器改坏"最难查的一种。
+    运行产物（`tests/_sandbox`、`tests/_reports`、`__pycache__` 等）都在 .gitignore 里，
+    `--exclude-standard` 会替我们排除，所以不会因此误报。
+    """
+    files = []
+    for extra in (["ls-files"], ["ls-files", "--others", "--exclude-standard"]):
+        try:
+            p = subprocess.run(["git", "-C", str(REPO)] + extra, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=60)
+            files.extend(f for f in p.stdout.splitlines() if f.strip())
+        except Exception:                                         # noqa: BLE001
+            continue
     snap = {}
-    for rel in files:
+    for rel in dict.fromkeys(files):                              # 去重保序
         f = REPO / rel
+        # 目录（git 只会列出文件，这里兜一道：符号链接指向目录之类）与不可读项记 None
         try:
             snap[rel] = hashlib.sha1(f.read_bytes()).hexdigest()
         except OSError:
@@ -45,8 +56,20 @@ def repo_snapshot():
 
 
 def repo_diff(before, after):
-    changed = [k for k in set(before) | set(after) if before.get(k) != after.get(k)]
-    return sorted(changed)
+    """快照差异：条目直接带「新增 / 删除 / 改动」，跑测试的人一眼看出是什么性质的变化。"""
+    out = []
+    for k in sorted(set(before) | set(after)):
+        a, b = before.get(k), after.get(k)
+        if a == b:
+            continue
+        if a is None:
+            out.append("新增 %s" % k)
+        elif b is None:
+            out.append("删除 %s" % k)
+        else:
+            out.append("改动 %s" % k)
+    return out
+
 
 
 # ----------------------------------------------------------------- 双份引擎 / 镜像

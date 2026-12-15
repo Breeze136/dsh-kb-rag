@@ -17,6 +17,44 @@ tools/doc_list.txt
 tools/交接文档.md
 
 # 测试框架的运行产物（沙箱与报告；可随时重建）
+# 跑 node suite 时 preparePkg() 就地生成的夹具包，绝不入库
+/pkg/
+/dsh_home/
+/pip-*/
+/torchinductor_*/
+/tests/pkg/
+/hosthalf/
 tests/_sandbox/
 tests/_reports/
 tests/_cache/
+
+# 工作产生的临时产物（不入库）
+# ①dsh 运维工具留下的排他锁（每次写文件都可能落一个，内容是空的）
+**/.dsh-ops-update-*.lock
+.dsh-ops-update-*.lock
+# ② 验证/探测产物（本次三个更新的取证目录）
+/_e2e/
+# ②b 渲染层 L2 校验沙箱（把已装插件装进 _chk/l2pkg 再喂真实响应；并发会话也会写这里）
+/_chk/
+/reports/
+# ③ 仓库根下的临时 JSON（_batch.json / _q.json 这类）与并发实验目录
+/_*.json
+/_concurrent/
+# ④ 测试运行日志与临时 DSH_HOME
+tests/_last_full*.txt
+tests/dsh_home/
+# ⑤ npm 包的 prepack 生成物（由 scripts/sync-agents.mjs 从仓库 agents/ 与 mcp-server/ 复制）
+npm-package/agents/
+npm-package/mcp-server/
+
+# ⑥ 临时工作目录 / 我自己的取证样本（含真实 DOI 与真实论文，绝不能进公开仓库）
+/_tmp/
+/_probe_*
+
+# ⑦ 本机研究资料：真实论文 PDF、研究笔记、会话状态（一律不入库）
+/papers/
+/*-on-*.md
+/.kb-rag/
+
+# ⑧ 宣传素材的本地预览（make_promo_assets.py --sheet 生成，不入库）
+/docs/assets/promo/_preview/

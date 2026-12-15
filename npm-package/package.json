@@ -1,10 +1,11 @@
 {
   "name": "dsh-kb-rag",
-  "version": "1.6.7",
-  "description": "Local literature knowledge-base RAG for DSH: hybrid BM25 + vector retrieval, cross-encoder reranking, cited answers with section- and page-level provenance, metadata-only refresh and background ingest with progress polling, over a SQLite index.",
+  "version": "1.7.0",
+  "description": "Literature knowledge base for DSH and MCP clients. Index PDFs or a Zotero library into one SQLite file; search and RAG tools return passages with section, page and DOI. Embedding and reranking run locally.",
   "type": "module",
   "main": "lib/index.js",
   "bin": {
+    "dsh-kb-rag": "./agents/install.mjs",
     "dsh-kb-rag-install": "./install.mjs"
   },
   "exports": {
@@ -20,18 +21,37 @@
     "lib/guidance.js",
     "lib/client.js",
     "install.mjs",
+    "install.cmd",
+    "install-codex.cmd",
     "kb_engine.py",
     "cordis.patch.yml",
+    "requirements.txt",
+    "requirements-paper.txt",
+    "skills",
+    "agents",
+    "mcp-server",
+    "scripts/sync-agents.mjs",
+    "scripts/lib",
     "scripts/install.ps1",
     "scripts/install.sh",
+    "scripts/install-codex.ps1",
+    "scripts/mcp_smoke.py",
     "scripts/doi_pdf.mjs",
+    "scripts/doi_pdf_browser.mjs",
+    "scripts/fetch_policy.mjs",
+    "scripts/download_events.mjs",
+    "scripts/open_kb_profile.mjs",
     "README.md",
     "SECURITY.md",
     "LICENSE"
   ],
+  "scripts": {
+    "prepack": "node scripts/sync-agents.mjs"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",
+    "deepseek-harness",
     "rag",
     "knowledge-base",
     "literature",
@@ -39,7 +59,21 @@
     "sqlite",
     "embedding",
     "rerank",
-    "mcp"
+    "mcp",
+    "mcp-server",
+    "pdf",
+    "local-rag",
+    "offline-rag",
+    "literature-review",
+    "paper-search",
+    "citation",
+    "doi",
+    "research-tools",
+    "semantic-search",
+    "bge-small",
+    "bge-reranker",
+    "codex",
+    "claude-code"
   ],
   "license": "MIT",
   "publishConfig": {
@@ -57,16 +91,17 @@
     "client": {
       "platform": "web",
       "inject": [
-        "@deepseek-ai/dsh-client-runtime",
-        "@deepseek-ai/dsh-client-ui-conversation"
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-primitives"
       ]
     }
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
-    "@deepseek-ai/dsh-tools": "^0.1.0-rc.6"
+    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.2 <0.4.0"
   },
   "engines": {
+    "dsh": ">=0.2.1-rc.2 <0.4.0",
     "node": ">=18"
   }
 }

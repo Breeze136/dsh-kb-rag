@@ -1,7 +1,7 @@
 """References 判定与引文关联的**合成**用例（不依赖真实库、不依赖模型）。
 
 这里放的是"曾经真的踩过"的版式：
-  · Wiley 紧贴式 `1J. Valasek`（曾被正则排除，某篇综述 237 条只剩 5 条）
+  · 出版商紧贴式 `1A. Author`（曾被正则排除，某篇综述 237 条只剩 5 条）
   · 正文编号列表 / 作者单位行 / `2D materials`（曾被误判成条目）
   · 标题与条目挤在一段的"流式"版式 / 巨段文献表（行首锚定检测看不到）
   · 补充材料 `S1.` 编号
@@ -50,22 +50,22 @@ def run(ctx):
               "References" in sec and all(w == 0 for w in sec["References"]), sorted(sec))
     ctx.check("正文仍有可检索分块", sum(1 for _s, w, *_ in ch if w > 0) >= 3)
 
-    # —— B. Wiley 紧贴式 + 内容：条目与文内编号都要认 ——
-    wiley = "REFERENCES\n\n1J. Valasek, Phys. Rev. 17(4), 475 (1921).\n" \
-            "2D. R. Callaby, J. Appl. Phys. 36(9), 2751 (1965).\n" \
-            "3Y. S. Kim, Appl. Phys. Lett. 86(10), 102907 (2005).\n"
-    refs = k._parse_references(wiley)
-    ctx.check("紧贴式 '1J. Valasek' 被认成条目", 1 in refs and "Valasek" in refs[1], sorted(refs))
+    # —— B. 出版商紧贴式 + 内容：条目与文内编号都要认 ——
+    tight = "REFERENCES\n\n1A. Author, Example Journal 17(4), 475 (1921).\n" \
+            "2B. Author, Example Journal 36(9), 2751 (1965).\n" \
+            "3C. Author, Example Journal 86(10), 102907 (2005).\n"
+    refs = k._parse_references(tight)
+    ctx.check("紧贴式 '1A. Author' 被认成条目", 1 in refs and "Author" in refs[1], sorted(refs))
     ctx.check("紧贴式条目数 ≥3（不再整表丢失）", len(refs) >= 3, len(refs))
     ctx.check("'2D materials' 不会被当成条目",
               not k._REF_ENTRY_TIGHT_RE.match("2D materials such as graphene"))
-    ctx.check("'1J.' 与 '1Smith' 仍被认成条目",
-              bool(k._REF_ENTRY_TIGHT_RE.match("1J. Valasek, Phys. Rev. 1, 1 (1920)."))
-              and bool(k._REF_ENTRY_TIGHT_RE.match("1Smith J., Nature 411, 665 (2001).")))
+    ctx.check("'1A.' 与 '1Smith' 仍被认成条目",
+              bool(k._REF_ENTRY_TIGHT_RE.match("1A. Author, Example Journal 1, 1 (1920)."))
+              and bool(k._REF_ENTRY_TIGHT_RE.match("1Smith J., Example Journal 411, 665 (2001).")))
 
     # —— C. 补充材料 S 编号（条目侧 + 文内引用侧）——
-    srefs = k._parse_references("References:\nS1. Lee, C. et al. ACS Nano 4, 2695 (2010).\n"
-                                "S2. Li, H. et al. Adv. Funct. Mater. 22, 1 (2012).\n")
+    srefs = k._parse_references("References:\nS1. Author A. et al. Example Journal 4, 2695 (2010).\n"
+                                "S2. Author B. et al. Example Journal 22, 1 (2012).\n")
     ctx.check("S1./S2. 编号被认成条目 1/2", sorted(srefs) == [1, 2], sorted(srefs))
     ctx.check("文内 [S3] 被识别为引用编号",
               "S3" in k._INCITE_RE.findall("as shown previously [S3] and [1,2]"))
@@ -97,9 +97,9 @@ def run(ctx):
     # —— E. 巨段文献表（条目不在行首 + 编号不严格递增）——
     giant = "Title of a review about graphene plasmonics\n\n" + (
         "The field has grown rapidly over the past decade and several reviews exist. ") * 3 + (
-        "[1] A. Author, Nature Photonics 5, 1 (2011). [2] B. Author, Nano Letters 12, 2 (2012). "
-        "[4] C. Author, ACS Nano 7, 3 (2013). [3] D. Author, Physical Review B 88, 4 (2013). "
-        "[5] E. Author, Science 340, 5 (2013). [6] F. Author, Nature Materials 12, 6 (2013). ")
+        "[1] A. Author, Example Journal A 5, 1 (2011). [2] B. Author, Example Journal B 12, 2 (2012). "
+        "[4] C. Author, Example Journal C 7, 3 (2013). [3] D. Author, Example Journal D 88, 4 (2013). "
+        "[5] E. Author, Example Journal E 340, 5 (2013). [6] F. Author, Example Journal F 12, 6 (2013). ")
     chg = k.chunk_document(giant)
     refs_g = [t for s, _w, t, *_ in chg if s == "References"]
     ctx.check("巨段文献表（编号交叉）仍被识别", bool(refs_g), sorted(sections(chg)))

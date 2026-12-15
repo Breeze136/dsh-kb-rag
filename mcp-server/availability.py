@@ -16,7 +16,8 @@
   * ``KB_MCP_NO_PROBE`` =1 时跳过环境探测，只应用上面两个列表
 
 被隔离的工具不会出现在 MCP 工具列表里；它们的名字与原因由 ``kb_mcp_status`` 工具报告，
-因此"工具不见了"永远能查到原因，而不是无声蒸发。
+因此"工具不见了"永远能查到原因，而不是无声蒸发。为此 ``KB_MCP_TOOLS`` 白名单**不会**
+关掉 ``kb_mcp_status``：诊断入口始终注册（唯一例外是用户用 ``KB_MCP_EXCLUDE`` 显式排除它）。
 """
 from __future__ import annotations
 
@@ -83,11 +84,18 @@ TOOL_REQUIREMENTS = {
     "kb_status": (),
     "kb_zotero": ("pymupdf", "zotero"),
     "kb_search": (),
+    "kb_verify": (),
     "kb_rag": (),
+    "kb_figures": (),
     "kb_stats": (),
     "kb_dedup": (),
     "kb_clear": (),
     "kb_fetch": ("network",),
+    # kb_web（1.7.0）：只走网络，不依赖任何 Python 包；离线开关（KB_RAG_OFFLINE=1）下按 network 隔离，
+    # 与 kb_fetch 同一判据 —— 离线时它必然失败，注册出去只会让 agent 白撞一次。
+    "kb_web": ("network",),
+    # kb_library（2026-12-10）：纯本地文件操作（读库 + 落目录树），无网络/无模型前置。
+    "kb_library": (),
     "kb_mcp_status": (),
 }
 
@@ -149,6 +157,59 @@ def probe_environment(engine_available=True):
     return caps
 
 
+# ---------------------------------------------------------------- 模型缓存
+#
+# 缺模型不会让 `kb_search` 报错，只会静默降级为关键词（响应里 mode_used=keyword）。
+# 首装用户看到的唯一线索是一段被截断的 OSError，所以状态卡必须自己报一下。
+# 判据与引擎 `_model_cache_state()` 一致（config/modules + 权重），但只读、stdlib，
+# 不为此拉起守护进程。
+_MODEL_WEIGHT_PATTERNS = ("*.safetensors", "*.bin", "*.onnx", "*.pt", "*.pth", "*.ckpt")
+
+
+def _hf_cache_root():
+    """HF 缓存根：HF_HUB_CACHE > HUGGINGFACE_HUB_CACHE > HF_HOME/hub > 默认。"""
+    for key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        value = os.environ.get(key)
+        if value:
+            return Path(value).expanduser()
+    home = os.environ.get("HF_HOME")
+    if home:
+        return Path(home).expanduser() / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def model_cache_state(name):
+    """模型是否完整落盘（不加载、不联网）：{name, installed, partial, cache_dir, source}。"""
+    raw = str(name or "")
+    local = Path(os.path.expanduser(raw))
+
+    def _has_weights(d):
+        return any(any(p.is_file() for p in d.glob(pat)) for pat in _MODEL_WEIGHT_PATTERNS)
+
+    if local.is_dir():
+        has_cfg = (local / "config.json").is_file() or (local / "modules.json").is_file()
+        return {"name": raw, "installed": bool(has_cfg and _has_weights(local)),
+                "partial": bool(has_cfg and not _has_weights(local)),
+                "cache_dir": str(local), "source": "local"}
+    root = _hf_cache_root() / ("models--" + raw.replace("/", "--"))
+    snaps = sorted((root / "snapshots").glob("*")) if (root / "snapshots").is_dir() else []
+    complete = [s for s in snaps
+                if ((s / "config.json").is_file() or (s / "modules.json").is_file())
+                and _has_weights(s)]
+    partial = [s for s in snaps
+               if ((s / "config.json").is_file() or (s / "modules.json").is_file())
+               and not _has_weights(s)]
+    return {"name": raw, "installed": bool(complete), "partial": bool(partial and not complete),
+            "cache_dir": str(root), "snapshots": len(snaps), "source": "hf"}
+
+
+def model_facts():
+    """嵌入/精排两个模型的缓存状态（给 kb_mcp_status 用）。"""
+    embed = os.environ.get("KB_EMBED_MODEL", "BAAI/bge-small-zh-v1.5")
+    rerank = os.environ.get("KB_RERANK_MODEL", "BAAI/bge-reranker-base")
+    return {"embed": model_cache_state(embed), "rerank": model_cache_state(rerank)}
+
+
 def _parse_list(value):
     raw = (value or "").replace(",", " ").split()
     return [x.strip() for x in raw if x.strip()]
@@ -202,11 +263,19 @@ def quarantine(caps):
     if unknown:
         notes.append("KB_MCP_TOOLS/KB_MCP_EXCLUDE 里有未知工具名（已忽略）：%s" % ", ".join(sorted(set(unknown))))
     if allow:
+        # 诊断入口永远保留：白名单最常见的故障就是「工具不见了」，而唯一能解释原因的工具
+        # （kb_mcp_status）若跟着被关掉，就再也查不到（评审 P2-6）。引擎缺失分支一直显式
+        # 保留它（见上），这里对齐同一条规则。
         for n in ALL_TOOLS:
+            if n == "kb_mcp_status":
+                continue
             if n not in allow:
                 quarantined.setdefault(n, "不在 KB_MCP_TOOLS 白名单内")
             elif n in quarantined:
                 quarantined[n] += "（虽在 KB_MCP_TOOLS 白名单内，但能力不满足，仍未注册）"
+        if "kb_mcp_status" not in allow:
+            notes.append("KB_MCP_TOOLS 白名单未列出 kb_mcp_status：诊断工具始终保留，"
+                         "调用它可以查被隔离工具的名单与原因")
     if deny:
         for n in deny:
             if n in ALL_TOOLS:
