@@ -1,11 +1,11 @@
-# Upgrading from 1.6.8 to 1.7.0
+# Upgrading from 1.6.8 to 1.7.1
 
-> **This is the only upgrade guide for 1.7.0.** npm published 1.6.8 and then nothing until 1.7.0: the
+> **This is the only upgrade guide for 1.7.1.** npm published 1.6.8 and then nothing until 1.7.1: the
 > work in between was developed as four internal batches — `1.7.0` (evidence layer), `1.8.0` (real
 > figures + citation blocks), `1.8.1` (live ingest progress) and `1.9.0` (installation and
 > consolidation) — and **none of them was ever released on its own**. Everything below therefore
-> arrives in one step. The final 1.7.0 hardening pass (kb_library, packaged skills, browser_channel,
-> kb-paper optional deps and the pre-release review fixes) is described in §7.
+> arrives in one step. The 1.7.1 release includes the 1.7.0 feature baseline (kb_library, packaged skills, browser_channel,
+> kb-paper optional deps and the pre-release review fixes) and the 1.7.1 fixes described in §7.
 > `UPGRADE-1.8.0.md` is kept only as a redirect stub.
 > Install commands live in [INSTALL.md](INSTALL.md).
 
@@ -13,7 +13,7 @@
 
 | Item | Value | Was (1.6.8) |
 |---|---|---|
-| npm package / DSH plugin | **1.7.0** | 1.6.8 |
+| npm package / DSH plugin | **1.7.1** | 1.6.8 |
 | Engine `VERSION` | **3.7.6** | 3.5.0 |
 | Library schema (`user_version`) | **6** | 4 |
 | `PARSER_REV` | **5** | 5 |
@@ -22,7 +22,7 @@
 ## 1. One migration, and it is additive — schema v4 → v6
 
 `SCHEMA_VERSION` 4 → 6 is purely additive: v5 adds the `figures` table, v6 is a later additive
-step. The first time 1.7.0 opens an existing `.kb`, `_migrate()` applies both in order. Chunking,
+step. The first time 1.7.1 opens an existing `.kb`, `_migrate()` applies both in order. Chunking,
 vectors and metadata are untouched, and `kb_stats` does **not** report the library as stale —
 there is nothing to re-ingest.
 
@@ -174,7 +174,7 @@ No configuration is needed; there is no new environment variable.
 
 1. Quit DSH completely.
 2. Reopen DSH, go to **Settings → Plugins**.
-3. Uninstall `dsh-kb-rag` (1.6.8), restart, then install **1.7.0**.
+3. Uninstall `dsh-kb-rag` (1.6.8), restart, then install **1.7.1**.
 4. Restart DSH and start a **new** conversation. Tools are injected when a conversation is
    created, so an existing conversation keeps the old tool list.
 
@@ -182,14 +182,14 @@ No configuration is needed; there is no new environment variable.
 > `dsh plugin --profile desktop add ...` 会直接报 `profile "desktop" is managed exclusively by the
 > Electron application` —— 桌面端只能在插件面板里装/升级。`web` / `dsh-tui` 这类 profile 可以用
 > `dsh plugin --profile <name> add file:<本地 tgz>` 装（实测本地 tarball 1.1 s 装好，
-> `dsh --profile web --help` 会打印 `[kb-rag] static tools registered (v1.7.0)` + 15 个工具）。
+> `dsh --profile web --help` 会打印 `[kb-rag] static tools registered (v1.7.1)` + 15 个工具）。
 
 Installing with an explicit version matters when you drive pnpm yourself: `dsh plugin add
 dsh-kb-rag@latest` can silently resolve to an older version because of pnpm's
 `minimumReleaseAge` supply-chain policy. Pin the version:
 
 ```bash
-dsh plugin --profile desktop add dsh-kb-rag@1.7.0
+dsh plugin --profile desktop add dsh-kb-rag@1.7.1
 ```
 
 Then check three things: the installed
@@ -220,7 +220,7 @@ Verified on 2026-11-17 (Windows, DSH 0.2.2-rc.1, live session, no app restart):
 cp -a "$HOME/.dsh/profiles/desktop/node_modules/dsh-kb-rag"       "$HOME/.dsh/backups/kb-rag-1.6.8-desktop-$(date +%Y%m%d-%H%M%S)"
 
 # 1) 用新包覆盖（保留目录本身，只换内容）
-T=$(mktemp -d) && tar -xzf dsh-kb-rag-1.7.0.tgz -C "$T"
+T=$(mktemp -d) && tar -xzf dsh-kb-rag-1.7.1.tgz -C "$T"
 P="$HOME/.dsh/profiles/desktop/node_modules/dsh-kb-rag"
 rm -rf "$P/lib" "$P/mcp-server" "$P/agents" "$P/scripts"
 cp -a "$T/package/." "$P/"
@@ -244,7 +244,7 @@ cp -a "$T/package/." "$P/"
 
 ## Rolling back
 
-1.7.0 writes schema **6**, and a 1.6.8 engine reads it fine — it ignores the extra tables. So downgrading is a plugin swap, not a data operation: uninstall 1.7.0, install 1.6.8, start a
+1.7.1 writes schema **6**, and a 1.6.8 engine reads it fine — it ignores the extra tables. So downgrading is a plugin swap, not a data operation: uninstall 1.7.1, install 1.6.8, start a
 new conversation. Nothing was written back into `chunks` or `docs`, and the figure files stay on disk
 (unused) until you delete `<kb>/figures`.
 
@@ -259,9 +259,9 @@ python tests/run.py --only quote        # evidence layer: sentence selection, fl
 `kb_stats` should show `schema_version: 6`, `parser_rev: 5`, `stale_docs: 0`, and a
 `query_cache` block with `layer: "mem"` after the first search.
 
-## 7. Final 1.7.0 additions (merged before publish)
+## 7. Final baseline additions (merged in 1.7.1)
 
-Everything in this section is part of the same 1.7.0 release.
+Everything in this section is part of the same 1.7.1 release (the 1.7.0 feature baseline).
 
 | Category | Change | What you need to do |
 |---|---|---|
@@ -275,7 +275,7 @@ Everything in this section is part of the same 1.7.0 release.
 
 ### Rolling back
 
-Keep the `dsh-kb-rag-1.7.0.tgz` you installed and a backup of `node_modules/dsh-kb-rag/`; roll back by
+Keep the `dsh-kb-rag-1.7.1.tgz` you installed and a backup of `node_modules/dsh-kb-rag/`; roll back by
 copying the backup back and restarting DSH. The 15 skill entries in `<DSH_HOME>/skills` may stay or be
 deleted (they are only loaded when present). The library schema stays at v6 and a 1.6.8 engine ignores
 the extra table.

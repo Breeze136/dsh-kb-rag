@@ -15,6 +15,7 @@ from pathlib import Path
 ENGINE = Path(__file__).resolve().parent.parent / "kb_engine.py"
 #: 与 ENGINE 同一个对象，供调用方（server.py 的能力探测）表达"引擎是否存在"。
 ENGINE_PATH = ENGINE
+ENGINE_ORIGIN_ARG = "--kb-origin=mcp"   # 1.7.1 本地调用日志：来源=mcp
 DEFAULT_KB_ROOT = os.environ.get("KB_RAG_ROOT", str(Path.home() / ".kb-rag"))
 # 默认用当前解释器（MCP 服务由哪个 Python 拉起就用哪个），避免裸 "python" 命中错误解释器；
 # 可用 KB_RAG_PYTHON 显式覆盖。
@@ -69,7 +70,7 @@ class EngineClient:
         if self.proc is not None and self.proc.returncode is None:
             return
         self.proc = await asyncio.create_subprocess_exec(
-            self.python, self.engine_path, "serve",
+            self.python, self.engine_path, "serve", ENGINE_ORIGIN_ARG,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -514,6 +515,13 @@ def _evidence_lines(r):
     loc = r.get("locator") if isinstance(r.get("locator"), str) else ""
     if loc.strip():
         out.append("↳ 定位：" + _one_line(loc, 240))
+    id_bits = []
+    if isinstance(r.get("doc_id"), int):
+        id_bits.append("doc_id=%s" % r["doc_id"])
+    if isinstance(r.get("seq"), int):
+        id_bits.append("seq=%s" % r["seq"])
+    if id_bits:
+        out.append("↳ 索引：" + " · ".join(id_bits))
     return out
 
 

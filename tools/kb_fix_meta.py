@@ -11,7 +11,7 @@
 #   python tools/kb_fix_meta.py --all                        # 全库：只补 journal 为空的行
 #   python tools/kb_fix_meta.py 10.5555/12345678 --dry-run    # 只看会改什么
 #   python tools/kb_fix_meta.py --like "some title fragment"  # 按路径/标题子串圈定
-#   python tools/kb_fix_meta.py --db D:\papers\.kb\kb.sqlite
+#   python tools/kb_fix_meta.py --db D:\your-papers\.kb\kb.sqlite
 import argparse
 import json
 import os

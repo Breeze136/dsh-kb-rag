@@ -340,7 +340,7 @@ node agents/print-mcp-config.mjs --write ~/.<host>/mcp.json   # 合并写入（�
 
 要点（为什么不是相对路径）：这些宿主按**自己的** cwd 起进程，所以脚本一律输出绝对路径
 （解释器 / `mcp-server/server.py` / `KB_RAG_ROOT`）。实测从任意 cwd 起这份配置：
-`serverInfo kb-rag 1.7.0`（版本串跟插件版本走，即当前发布版本 1.7.0）、14 工具、`kb_search` 正常出卡片。
+`serverInfo kb-rag 1.7.1`（版本串跟插件版本走，即当前发布版本 1.7.1）、14 工具、`kb_search` 正常出卡片。
 `--agent <id>` 只是借用某个适配器的默认 `ui.format`，纯 MCP 宿主不需要它。
 
 ---

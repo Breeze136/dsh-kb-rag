@@ -110,6 +110,8 @@ python "<本仓库路径>/mcp-server/server.py"
 | `KB_RAG_NET_ENV` | 无 | 网络环境声明（如 `campus` / `home`），随 `kb_fetch` 传给引擎；未设即 `unknown` |
 | `HF_ENDPOINT` | 无 | 模型镜像（如 `https://hf-mirror.com`）；直连下载失败时引擎自动切 `https://hf-mirror.com` 重试 |
 | `UNPAYWALL_EMAIL` | 内置占位值 | `kb_fetch` 走到 Unpaywall 开放获取兜底时使用的联系邮箱 |
+| `KB_CALL_LOG` | 关闭 | `=1` 开启引擎本地调用日志（仅时间/来源/命令/状态/耗时，约 25 B 一行；MCP 来源记为 `m`） |
+| `KB_CALL_LOG_DIR` | 平台用户级目录 | 覆盖调用日志根目录；只接受本地绝对路径 |
 
 ## 异步与超时
 

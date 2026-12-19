@@ -1,4 +1,4 @@
-# QUICKSTART — 五分钟上手（v1.7.0）
+# QUICKSTART — 五分钟上手（v1.7.1）
 
 本页是 **DSH 桌面端** 的五分钟路线：装依赖 → 建库 → 检索 → 常见坑。想用 MCP（Claude Desktop / Kimi 等桌面 agent）？看 [mcp-server/README.md](mcp-server/README.md)。
 
@@ -6,15 +6,15 @@
 > 进度显示在**会话头部「后台任务」面板**，入库进度还直接画在**工具卡片**上（都是 1.7.0 起）；
 > 下载期间聊天不阻塞，检索会自动降级成关键词。
 >
-> 版本说明：npm 上此前只发过 1.6.8；**1.7.0 是下一个发布版**，把 1.6.8 之后的四批活（证据层 / 插图与引用块 / 实时进度 / 安装整理）一次发全。以 [docs/INSTALL.md](docs/INSTALL.md) 为准。
+> 版本说明：npm 上此前只发过 1.6.8；**本次发布 1.7.1**，包含 1.7.0 的全部能力（证据层 / 插图与引用块 / 实时进度 / 安装整理）以及 1.7.1 的补丁。以 [docs/INSTALL.md](docs/INSTALL.md) 为准。
 
 ## 第 1 分钟 · 安装
 
 1. 打开 **设置 → 插件**。
-2. 搜索 `kb-rag`（包名 `dsh-kb-rag`），选 **1.7.0** 安装。
+2. 搜索 `kb-rag`（包名 `dsh-kb-rag`），选 **1.7.1** 安装。
 3. 重启 DSH，新建会话。
 
-桌面端需要 0.2 及以上；1.6.7 及更早会被兼容检查拒绝（peer 只到 `@deepseek-ai/dsh-tools@0.1.x`）。已经在用旧版的，先在面板卸载，重启后再装 1.7.0（装了 1.6.7 的步骤相同，只是多跨几个版本）。
+桌面端需要 0.2 及以上；1.6.7 及更早会被兼容检查拒绝（peer 只到 `@deepseek-ai/dsh-tools@0.1.x`）。已经在用旧版的，先在面板卸载，重启后再装 1.7.1（装了 1.6.7 的步骤相同，只是多跨几个版本）。
 
 完整安装说明（只有 DSH、没有系统 Python 的机器、镜像、验证、排错）见 [docs/INSTALL.md](docs/INSTALL.md)；不想自己敲命令的，把该文件里的**懒人提示词**整段贴给 DSH，点一次同意即可。
 
@@ -41,9 +41,9 @@ dsh plugin --profile web remove dsh-kb-rag
 
 ### 升级
 
-面板里卸载旧版 → 重启 DSH → 安装 1.7.0。不要在同一 profile 里执行 `npm install dsh-kb-rag`：npm 与 pnpm 的目录布局会打架。
+面板里卸载旧版 → 重启 DSH → 安装 1.7.1。不要在同一 profile 里执行 `npm install dsh-kb-rag`：npm 与 pnpm 的目录布局会打架。
 
-从 1.6.8 升上来：库结构 v4 → **v5**（新增 `figures` 表，纯加法，打开旧库时自动迁移，**不需要重灌**）；`PARSER_REV` 仍是 5，引擎 `VERSION` 是 3.7.0（换了 `indexed_with` 的只会提示陈旧，`kb_ingest` 重跑即回填）。老库的插图用 `kb_figures({all: true})` 补一次，或下次入库同一批 PDF 时顺手抽。库结构一次到 v5，没有分步升级这回事。细节见 [docs/UPGRADE-1.7.0.md](docs/UPGRADE-1.7.0.md)（本版唯一的升级文档）。
+从 1.6.8 升上来：库结构 v4 → **v6**（v5 新增 `figures` 表，v6 为后续纯加法，打开旧库时自动迁移，**不需要重灌**）；`PARSER_REV` 仍是 5，引擎 `VERSION` 是 3.7.6（换了 `indexed_with` 的只会提示陈旧，`kb_ingest` 重跑即回填）。老库的插图用 `kb_figures({all: true})` 补一次，或下次入库同一批 PDF 时顺手抽。细节见 [docs/UPGRADE-1.7.0.md](docs/UPGRADE-1.7.0.md)。
 
 ### 手工部署（不装插件）
 
@@ -92,7 +92,7 @@ dsh plugin --profile web remove dsh-kb-rag
 
 - **装完工具不出现**：工具在会话创建时注入 → 重启 DSH 并开**新**会话。
 - **新会话里 `/kb` 不显示**：命令列表还没刷新，先随便发一条消息，再输入 `/kb`；工具调用本身不受影响。
-- **插件面板装不上**：1.6.7 及更早的 peer 范围与 0.2 不兼容，装 1.7.0；已在用旧版的先卸载再装。确认 `node_modules/dsh-kb-rag/package.json` 的版本是 1.7.0。没系统 Python 的机器先把 [docs/INSTALL.md](docs/INSTALL.md) 的 DSH 自举段走一遍。
+- **插件面板装不上**：1.6.7 及更早的 peer 范围与 0.2 不兼容，装 1.7.1；已在用旧版的先卸载再装。确认 `node_modules/dsh-kb-rag/package.json` 的版本是 1.7.1。没系统 Python 的机器先把 [docs/INSTALL.md](docs/INSTALL.md) 的 DSH 自举段走一遍。
 - **卡片上没有进度条**：当前会话的 agent preset 必须挂 `jobs` 服务（桌面端默认挂）；没挂时退回「已等待 Ns」计时器，入库本身照常，只是会话头部也看不到后台任务。
 - **首次检索慢（约 10–15 秒）**：模型加载；守护进程只加载一次，之后热态 `quick` 0.3 s 左右、`deep` 1.5 s 左右。看 `kb_stats` 的 `models` 判断是没下载还是没加载。
 - **下载被封（Cloudflare / 403 / “需真实浏览器”）**：反爬是**会话级**的。在浏览器里正常打开一次该期刊站点（需要时过一下验证/登录），把该站的 Cookie 导出成 Netscape cookies.txt（或 JSON 数组），设 `KB_FETCH_COOKIE_FILE=<文件>`；也可以直接 `KB_FETCH_COOKIE="cf_clearance=…; AWSALB=…"`。引擎启动的 Node 下载器会把这份会话带上（`KB_FETCH_DEBUG=1` 可看到每次请求的 cookie 条数/Referer）。

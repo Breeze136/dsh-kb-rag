@@ -166,6 +166,10 @@ When you ask, mention these three things:
 2. **Scope**: the whole library, one folder or a single paper; and whether to go outside the library when it falls short. If you already know the library lacks the information, say so.
 3. **Criterion**: what makes an answer acceptable, for example “only `matched` numbers”, “page numbers required”, “include the source sentence and its context”, “compare across papers”.
 
+In tool terms, one folder or one paper maps to `filters.path_prefix` / `filters.doc_id` on
+`kb_search` and `kb_rag`; search results now expose `doc_id` and `seq` so a follow-up can stay
+inside those key papers.
+
 > You do not have to name `kb_search` or `kb_verify`: with the skill installed, the model picks the
 > right tool for the task; naming them just saves a step.
 
@@ -181,7 +185,6 @@ kb-rag is built for common research tasks: finding a passage, a value or a figur
 | Manuscript preparation | “Trace each of the three numbers in this paragraph and say whether the paper measured or inferred it.” | Every number with a verdict, section, page and DOI. |
 | Figure reuse | “Provide the original Fig. 2 from this paper, with its caption.” | The original image and caption, ready to reuse. |
 | Peer-review response | “Find three passages that support or contradict this claim.” | Citations with page numbers and source sentences. |
-| Laboratory handover | “Ingest the 200 PDFs in this directory; skip duplicates and record invalid files.” | Incremental, de-duplicated ingestion; failures are recorded without stopping the batch. |
 
 Four tasks that take a bit longer:
 
@@ -250,7 +253,7 @@ There is no hard floor: anything that can run Python can run kb-rag; the differe
 ## Installation
 
 **DSH desktop.** Settings → Plugins → Add plugin → enter `dsh-kb-rag` (or the project address
-`https://github.com/Breeze136/dsh-kb-rag`) → install version **1.7.0** → restart DSH → open a new
+`https://github.com/Breeze136/dsh-kb-rag`) → install version **1.7.1** → restart DSH → open a new
 conversation. On first run, you are prompted to download the ~**1.15 GiB** local model; you can also run `/kb setup`
 in a conversation.
 
@@ -271,9 +274,9 @@ re-ingestion (the upgrade is schema-additive); figures are not extracted during 
 
 Day to day, just describe the task. When you want to try something new and do not know where to start, state the project background and current progress, then say what you need:
 
-> “I am working on <topic>; the project covers …, and my approach is …. I want to try a new
+> [I am working on <topic>; the project covers …, and my approach is …. I want to try a new
 > method and have no leads: tell me which conditions are reliable, with the specific experimental
-> parameters and relevant figures; I will check the source paper myself before finalising the parameters.”
+> parameters and relevant figures; I will check the source paper myself before finalising the parameters.]
 
 - **Record current progress**: put non-confidential experimental progress in a Markdown file you
   create in the workspace (any name, e.g. `PROGRESS.md`), and point the model to that file when
@@ -281,6 +284,10 @@ Day to day, just describe the task. When you want to try something new and do no
 - **Commands**: `/kb setup` starts model preparation and `/kb status` shows the status;
   `/kb on`, `/kb off`, `/kb policy`, `/kb format`, `/kb scope`, `/kb strict`, `/kb thorough` and
   `/kb save` are rarely needed day to day.
+- **Local call log (opt-in)**: with `KB_CALL_LOG=1`, the engine appends one compact CSV row per
+  top-level command (~25 B: completion time, origin, command, status, duration) under the user's
+  local log directory. Off by default; no queries, arguments or document content are stored.
+  Paths, size caps and privacy rules: [docs/TECHNICAL.md](docs/TECHNICAL.md) §9.7.
 
 ---
 

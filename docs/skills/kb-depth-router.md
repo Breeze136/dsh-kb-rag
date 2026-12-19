@@ -40,6 +40,12 @@ dsh: true
 
 **升级只升一次**：quick 没命中 → 升 deep 一次；deep 仍弱 → 判「库内无资料」并给补库出口，不再换词重试。
 
+**两段式精读（1.8.0）**：首轮检索只用来判断"哪几篇讲这个"，不要把首轮证据当终稿。
+拿到关键文献的 `doc_id` / 目录后，第二轮用 `kb_search` / `kb_rag` 的 `filters:{doc_id:...}` 或
+`filters:{path_prefix:"..."}` 把范围锁到这几篇，再按需 `depth:'deep'`、`detail:true`、`paragraph` /
+`neighbors` 回读方法段与相邻块。答案写完后按 `kb-answer-quality` §8 跑
+`kb_verify({answer:...})` 做答案级回读（它不会在 `kb_rag` 里自动运行）。
+
 ## 3. 成本（本机实测，2026-12-07，13 篇库，CPU 精排）
 
 | 模式 | 耗时 | 拿到什么 | 代价 |

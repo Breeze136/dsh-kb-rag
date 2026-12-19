@@ -24,8 +24,10 @@ Commands:
 """
 
 import array
+import contextlib
 import copy
 import csv
+import difflib
 import hashlib
 import json
 import math
@@ -90,6 +92,49 @@ def _load_workspace_engine_env():
                 os.environ[key] = value
     except OSError:
         pass
+
+
+def _default_call_log_root():
+    """User-local root for the optional call log (never inside the repository)."""
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA")
+        root = Path(base) if base else Path.home() / ".local" / "state"
+        return root / "kb-rag" / "calls"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Logs" / "kb-rag" / "calls"
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "kb-rag" / "calls"
+
+
+def _call_log_config_from_env():
+    """Capture KB_CALL_LOG/KB_CALL_LOG_DIR before workspace engine.env runs.
+
+    The call log is opt-in (KB_CALL_LOG=1) and accepts only a local absolute
+    directory.  Workspace files must not be able to turn on activity logging or
+    redirect it somewhere shared.
+    """
+    if os.environ.get("KB_CALL_LOG") != "1":
+        return False, None
+    raw = (os.environ.get("KB_CALL_LOG_DIR") or "").strip()
+    if raw:
+        raw = os.path.expanduser(raw)
+        if not os.path.isabs(raw) or raw.startswith("\\\\") or raw.startswith("//"):
+            return False, None
+        root = Path(raw)
+    else:
+        root = _default_call_log_root()
+    try:
+        if not root.is_absolute():
+            return False, None
+        text = str(root)
+        if text.startswith("\\\\") or text.startswith("//"):
+            return False, None
+        return True, text
+    except Exception:
+        return False, None
+
+
+_CALL_LOG_ENABLED, _CALL_LOG_ROOT_DIR = _call_log_config_from_env()
 
 
 _load_workspace_engine_env()
@@ -1634,7 +1679,7 @@ def _creation_year(pdf_meta):
 
 
 def connect(kb_root):
-    root = Path(kb_root)
+    root = Path(os.path.expanduser(str(kb_root)))
     root.mkdir(parents=True, exist_ok=True)
     db_file = root / "kb.sqlite"
     created = not db_file.exists()
@@ -2858,7 +2903,11 @@ def cmd_ingest(req):
     _invalidate_caches("ingest added=%d updated=%d meta=%d vectors=%d"
                        % (totals["added"], totals["updated"], totals["meta_changed"],
                           totals.get("vectors", 0)))
-    emb = get_embedder()
+    # A no-op ingest (every file skipped/duplicate, or only zero-chunk documents)
+    # must not cold-load the embedding model solely to fill the response metadata.
+    # get_embedder() was already attempted if any chunk actually needed a vector.
+    emb = _EMBEDDER
+    embedding_error = None if emb is not None else _EMBED_ERR
     resp = {
         "ok": True,
         "kb_root": str(Path(kb_root).resolve()),
@@ -2872,7 +2921,7 @@ def cmd_ingest(req):
         "embedding": _EMBED_NAME if emb is not None else None,
         # 向量链路不可用必须显式说明：以前只回 embedding=null，渲染层只剩"N 块 / 0 向量"，
         # 用户既不知道原因、也不知道检索已经降级（issue #2）。
-        "embedding_error": None if emb is not None else (_EMBED_ERR or "embedding model unavailable"),
+        "embedding_error": embedding_error,
         "vectors_missing": vectors_missing,
         "retry_secs": MODEL_RETRY_SECS,
         # 无人值守的三件套（contract §8.2）：停在哪、停了多少条、逐条记录在哪里。
@@ -2995,17 +3044,23 @@ def _record_embed_meta(db, vec):
 
 def _embed_new_chunks(db, doc_id):
     """Embed chunks that have no vector yet; returns count (0 when model absent)."""
-    if get_embedder() is None:
-        return 0
     rows = db.execute(
         "SELECT id, text FROM chunks WHERE doc_id = ? AND weight > 0 AND id NOT IN "
         "(SELECT chunk_id FROM vecs)", (doc_id,)).fetchall()
     if not rows:
         return 0
+    # Do not load the embedding model just to discover there is nothing to embed.
+    # Short/no-body documents can legitimately yield zero chunks; in a background
+    # job a cold model load would otherwise add ~17 s to every such batch.
+    if get_embedder() is None:
+        return 0
     vecs = encode([r["text"] for r in rows])
     db.executemany("INSERT OR REPLACE INTO vecs(chunk_id, vec) VALUES(?, ?)",
                    [(r["id"], pack_vec(v)) for r, v in zip(rows, vecs)])
     _record_embed_meta(db, vecs[0] if len(vecs) > 0 else None)
+    # Commit the vectors before the caller starts optional figure extraction;
+    # the write lock must not span a slow model call or PDF rendering.
+    db.commit()
     return len(rows)
 
 
@@ -3307,6 +3362,10 @@ def _ingest_file(db, f, force, files, totals, meta=None):
             "VALUES(?,?,?,?,?,?,?,?,?)",
             [(doc_id, sec, w, i, t, ps, pe, gs, ge)
              for i, (sec, w, t, ps, pe, gs, ge) in enumerate(chunks)])
+        # Release the write transaction before a possible cold model load/encode.
+        # Docs/chunks are already durable; if embedding is interrupted, the
+        # existing skipped/duplicate paths backfill missing vectors.
+        db.commit()
         n_vec = _embed_new_chunks(db, doc_id)
         # 真实插图：入库时顺手把图裁出来（单篇有预算上限，失败不影响入库）。
         # 关掉的方式：KB_FIGURES_INGEST=0（急着灌库时不抽图，事后再 figures 命令补）。
@@ -4160,6 +4219,42 @@ _NORM_SQL = {"title": _sq_norm("d.title"), "authors": _sq_norm("d.authors"),
 
 def build_where(filters):
     where, args = [], []
+    # 范围过滤（1.8.0）：doc_id = 单篇，path_prefix = 目录/文件。它们不是元数据子串，
+    # 必须单独处理，不能落到下面的 LIKE 分支。
+    doc_id = (filters or {}).get("doc_id")
+    if doc_id is not None and doc_id != "" and not isinstance(doc_id, bool):
+        try:
+            did = int(doc_id)
+        except (TypeError, ValueError):
+            did = 0
+        if did <= 0 or (isinstance(doc_id, float) and doc_id != did):
+            raise ValueError("doc_id 过滤需要正整数（见 kb_stats / 检索结果的 doc_id）")
+        where.append("d.id = ?")
+        args.append(did)
+    elif isinstance(doc_id, bool) or (doc_id is not None and doc_id != ""):
+        raise ValueError("doc_id 过滤需要正整数（见 kb_stats / 检索结果的 doc_id）")
+    path_prefix = (filters or {}).get("path_prefix")
+    if path_prefix is not None and str(path_prefix).strip() != "":
+        raw = os.path.expanduser(str(path_prefix).strip())
+        p = raw.replace("\\", "/")
+        # 相对路径按引擎 cwd 解析成绝对路径，与 docs.path 的存储口径一致。
+        if not re.match(r"^[A-Za-z]:/", p) and not p.startswith("/"):
+            p = os.path.abspath(p).replace("\\", "/")
+        p = p.rstrip("/")
+        if re.fullmatch(r"[A-Za-z]:", p):
+            p += "/"
+        if not p:
+            p = "/"
+        # Windows 路径大小写不敏感；Linux 上 lower() 最坏只会多包含大小写不同的兄弟目录，
+        # 但 docs.path 很少出现这种情形。用 substr 精确比较前缀，不用 LIKE，避免 % / _ 通配。
+        spn = "lower(replace(d.path, '\\', '/'))"
+        low = p.lower()
+        if p.endswith("/") and len(p) <= 3:
+            where.append(f"({spn} LIKE ?)")
+            args.append(low + "%")
+        else:
+            where.append(f"({spn} = ? OR substr({spn}, 1, ?) = ?)")
+            args.extend([low, len(low) + 1, low + "/"])
     for key, col in FILTER_COLS.items():
         v = filters.get(key)
         if v is None or v == "":
@@ -5279,6 +5374,22 @@ def _cite_norm(s):
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", (s or "").lower())
 
 
+def _author_name_match(authors, surname):
+    """作者串里是否出现这个姓。
+
+    Latin 姓氏按词边界匹配，避免 Wang 命中 WangX / Li 命中 Liang；CJK 没有空格，
+    保持子串匹配。
+    """
+    authors = str(authors or "")
+    surname = str(surname or "").strip()
+    if not authors or not surname:
+        return False
+    if re.fullmatch(r"[A-Za-z]+", surname):
+        pattern = r"(?<![A-Za-z])" + re.escape(surname) + r"(?![A-Za-z])"
+        return re.search(pattern, authors, re.I) is not None
+    return surname.lower() in authors.lower()
+
+
 def _match_cite_lib(cite_text, libdocs):
     """引文条目文本 -> 库内文献（宁缺勿错）。
 
@@ -5304,7 +5415,7 @@ def _match_cite_lib(cite_text, libdocs):
         surname = mw.group(0)
         year = int(my.group(1))
         for d in libdocs:
-            if d.get("year") == year and surname.lower() in (d.get("authors") or "").lower():
+            if d.get("year") == year and _author_name_match(d.get("authors"), surname):
                 return d
     return None
 
@@ -5986,6 +6097,8 @@ def _search_core(db, query, top_k, snippet_w, filters, mode, cache_mode="memory"
                 continue
             seen_dois.add(dkey)
         entry = {
+            "doc_id": r["doc_id"],
+            "seq": r["seq"],
             "file": Path(r["path"]).name,
             "path": r["path"],
             "title": r["title"],
@@ -6507,6 +6620,939 @@ def _verify_one(db, claim, top_k):
                         for c in pool[:top_k]]}
 
 
+# ---------------------------------------------------------------- answer audit (1.8.0)
+#
+# 交付后的"按参考文献查表 → 回读原文"。设计见 docs/DESIGN-ANSWER-AUDIT.md：
+#   answer markdown → 解析引用块 / 正文上标 / 参考文献 → 查 docs → 只在该篇内定位
+#   → 按 depth 读 block / section / doc → 规则判定 → 表格 + JSON。
+# 这里不调用 kb_search，也不重启 PDF 解析；chunks 本身就是按 seq 排好的原文。
+
+_AUDIT_SEV = {
+    "ref_unresolved": "fail", "quote_edited": "fail", "misattributed": "fail",
+    "quote_grafted": "fail", "quote_spliced": "fail", "quote_absent": "fail",
+    "polarity_flip": "fail", "number_absent": "fail",
+    "no_ref_block": "fail", "sup_without_ref": "fail", "quote_without_ref": "fail",
+    "ref_mismatch": "fail",
+    "quote_unverified": "warn", "cite_year_mismatch": "warn",
+    "cite_author_mismatch": "warn", "section_drift": "warn",
+    "inference_leak": "warn", "condition_dropped": "warn",
+    "claim_overreach": "warn", "overreach": "warn", "unsourced_number": "warn",
+    "ref_not_used": "warn", "bracket_citation": "warn",
+    "no_source_note": "warn", "no_stats_line": "warn",
+    "cite_missing": "info", "no_data_declared": "info",
+}
+
+_AUDIT_LABEL = {
+    "ref_unresolved": "参考文献未查到", "quote_edited": "原句被改写",
+    "quote_unverified": "原句未在该篇找到", "misattributed": "出处挂错",
+    "quote_grafted": "片段来自他篇", "quote_spliced": "原句拼接",
+    "quote_absent": "原文无此句", "cite_year_mismatch": "引用年份不符",
+    "cite_author_mismatch": "引用作者不符", "section_drift": "章节漂移",
+    "inference_leak": "推断被写成实测", "polarity_flip": "否定写成肯定",
+    "condition_dropped": "条件丢失", "number_absent": "数字不在原文",
+    "claim_overreach": "评价词无原文", "overreach": "主体词无原文",
+    "unsourced_number": "无出处数字", "ref_not_used": "条目未使用",
+    "bracket_citation": "正文使用 [n]", "no_source_note": "缺来源说明",
+    "no_stats_line": "缺 stats_line", "cite_missing": "引用块缺 cite",
+    "no_ref_block": "缺参考文献块", "sup_without_ref": "上标无条目",
+    "quote_without_ref": "引用块无条目", "ref_mismatch": "编号与 evidence 不符",
+    "no_data_declared": "声明库内无资料",
+}
+
+_AUDIT_SUP_MAP = {"⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
+                  "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9"}
+_AUDIT_SUP_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]+")
+_AUDIT_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
+_AUDIT_REFS_HEAD_RE = re.compile(r"^\s{0,3}#{1,6}\s*(?:参考文献|references?)\s*$", re.I)
+_AUDIT_REF_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*)?\[(\d+)\](?:\*\*)?\s*(.+)$")
+_AUDIT_QUOTE_LINE_RE = re.compile(r"^(?:\*\*)?\[(\d+)\](?:\*\*)?\s*❝\s*(.+)$")
+_AUDIT_NEG_RE = re.compile(
+    r"\b(?:not|no|without|never|neither|nor|cannot|can't|failed|absence|excluded|"
+    r"avoid(?:ed|s)?|lack(?:s|ed)?)\b|未|无|没有|不能|不会|并不|并非|不是|避免|缺乏", re.I)
+_AUDIT_HEDGE_RE = re.compile(
+    r"\b(?:presum\w*|assum\w*|expect\w*|anticipat\w*|suggest\w*|indicat\w*|"
+    r"impl(?:y|ies|ied)|probabl[ey]|likely|possibly|appears?\s+to|seems?\s+to|"
+    r"estimat\w*|may\s+be|might\s+be|could\s+be|should\s+be|is believed)\b"
+    r"|推测|推断|预期|假定|估计|据信|可能|或许|大概|应该是|作者认为|作者推断", re.I)
+_AUDIT_OVERREACH_RE = re.compile(
+    r"\b(?:best|optimal|optimum|must|always|never|prove[sd]?|demonstrat\w+|"
+    r"unique|first|unprecedented|without\s+exception|only)\b|"
+    r"最优|最佳|必须|必然|一定|证明|唯一|首次|前所未有|绝对|总是|无例外", re.I)
+_AUDIT_SUMMARY_START_RE = re.compile(
+    r"^\s*(?:these\s+results|therefore|thus|in\s+conclusion|collectively|overall|"
+    r"综上|因此|由此可见|这表明)", re.I)
+_AUDIT_NO_DATA_RE = re.compile(
+    r"(?:库内无(?:相关)?(?:资料|数据|文献)|根据现有资料无法回答|库内没有(?:相关)?(?:资料|数据|文献)|"
+    r"没有找到.{0,12}(?:文献|资料|数据)|no\s+relevant\s+(?:documents|data))", re.I)
+_AUDIT_SOURCE_NOTE_RE = re.compile(r"以上内容全部由\s*\[?\s*kb-rag", re.I)
+_AUDIT_STATS_RE = re.compile(r"检索\s+\d+(?:\.\d+)?\s*ms")
+_AUDIT_ATMOS_RE = re.compile(
+    r"\b(?:air|oxygen|argon|nitrogen|hydrogen|methane|CH4|H2|Ar|N2|O2|vacuum|"
+    r"ambient|atmospheric|inert)\b", re.I)
+_AUDIT_SUBSTRATE_RE = re.compile(
+    r"\b(?:copper|Cu|nickel|Ni|silicon|SiO2|SiC|sapphire|mica|quartz|glass|wafer|foil|substrate)\b",
+    re.I)
+_AUDIT_METHOD_RE = re.compile(
+    r"\b(?:CVD|PVD|ALD|sputter(?:ing)?|evaporat\w*|anneal\w*|deposition|growth|grown|grow|"
+    r"etch\w*|lithograph\w*|exfoliat\w*)\b", re.I)
+_AUDIT_UNIT_AFTER_SUP = re.compile(
+    r"^\s*(?:°C|℃|K\b|m\b|cm\b|mm\b|nm\b|µm\b|μm\b|Pa\b|kPa\b|MPa\b|GPa\b|"
+    r"Torr\b|bar\b|%|mol\b|wt\b|at\b|V\b|kV\b|h\b|min\b|s\b|Å\b)", re.I)
+
+
+def _audit_norm(s):
+    s = str(s or "").replace("\u00a0", " ")
+    s = (s.replace("’", "'").replace("‘", "'")
+          .replace("“", '"').replace("”", '"'))
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def _audit_plain(s):
+    """去掉 markdown 装饰，保留正文；供引用文本/参考答案匹配使用。"""
+    s = str(s or "")
+    s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r"\\([\\`*_{}\[\]()#+\-.!])", r"\1", s)
+    s = s.replace("**", "").replace("__", "").replace("`", "")
+    return s.strip()
+
+
+def _audit_finding(code, detail="", **extra):
+    out = {"code": code, "sev": _AUDIT_SEV.get(code, "warn"),
+           "label": _AUDIT_LABEL.get(code, code)}
+    if detail:
+        out["message"] = str(detail)
+    out.update(extra)
+    return out
+
+
+def _audit_split_quote_meta(text):
+    """引用块尾部 `（Author A · 2024 · Carbon · §Results · p.4）` → (原句, cite)。"""
+    text = str(text or "").strip()
+    m = re.search(r"\s*[（(]([^（）()]*?)[）)]\s*$", text)
+    if m:
+        meta = m.group(1).strip()
+        if meta and ("·" in meta or "•" in meta or "§" in meta or "p." in meta.lower()):
+            return text[:m.start()].strip(), meta
+    return text, ""
+
+
+def _audit_parse_cite(meta):
+    out = {"raw": meta or "", "author": None, "year": None,
+           "journal": None, "section": None, "page": None}
+    if not meta:
+        return out
+    parts = [p.strip() for p in re.split(r"\s*[·•]\s*", meta) if p.strip()]
+    for idx, p in enumerate(parts):
+        if p.startswith("§"):
+            out["section"] = p[1:].strip()
+            continue
+        if re.match(r"^p\.", p, re.I):
+            out["page"] = p
+            continue
+        ym = re.search(r"\b((?:19|20)\d{2})\b", p)
+        if ym:
+            out["year"] = int(ym.group(1))
+            continue
+        if idx == 0 and out["author"] is None:
+            out["author"] = p
+        elif out["journal"] is None:
+            out["journal"] = p
+    return out
+
+
+def _audit_sup_numbers(text):
+    """从一句正文里取上标引用号；指数（10⁶、cm⁻²、x²）不当引注。"""
+    out = []
+    for m in _AUDIT_SUP_RE.finditer(text or ""):
+        prev = text[m.start() - 1] if m.start() > 0 else ""
+        if prev in "⁻⁺ˉ" or prev.isdigit():
+            continue
+        if _AUDIT_UNIT_AFTER_SUP.match(text[m.end():]):
+            continue
+        digits = "".join(_AUDIT_SUP_MAP.get(c, "") for c in m.group(0))
+        if not digits:
+            continue
+        out.append(int(digits))
+    return out
+
+
+def _audit_parse_answer(answer):
+    """把答案拆成 references / quote blocks / 正文句（带上标号与位置）。"""
+    text = str(answer or "")
+    lines = text.splitlines()
+    refs, refs_order = {}, []
+    ref_head = None
+    ref_end = len(lines)
+    for i, line in enumerate(lines):
+        if _AUDIT_REFS_HEAD_RE.match(line):
+            ref_head = i
+            for j in range(i + 1, len(lines)):
+                if _AUDIT_HEADING_RE.match(lines[j]):
+                    ref_end = j
+                    break
+            break
+    has_ref_block = ref_head is not None
+    if has_ref_block:
+        cur = None
+        for i in range(ref_head + 1, ref_end):
+            raw = lines[i].strip()
+            if not raw:
+                continue
+            if (_AUDIT_SOURCE_NOTE_RE.search(raw)
+                    or (("快速检索" in raw or "深度检索" in raw)
+                        and _AUDIT_STATS_RE.search(raw))
+                    or raw.startswith("关键量证据：")):
+                break
+            if raw.startswith(">"):
+                continue
+            m = _AUDIT_REF_LINE_RE.match(lines[i])
+            if m:
+                n = int(m.group(1))
+                if n not in refs:
+                    refs_order.append(n)
+                refs[n] = {"n": n, "text": m.group(2).strip(), "line": i}
+                cur = refs[n]
+            elif cur is not None:
+                # 引用条目偶有换行：续到上一条，不另起假条。
+                cur["text"] += " " + raw
+
+    quotes = []
+    quote_lines = set()
+    i = 0
+    while i < len(lines):
+        if re.match(r"^\s*>", lines[i]):
+            start = i
+            block = []
+            while i < len(lines) and lines[i].strip() and re.match(r"^\s*>", lines[i]):
+                block.append(re.sub(r"^\s*>\s?", "", lines[i], count=1))
+                i += 1
+            joined = " ".join(x.strip() for x in block if x.strip()).strip()
+            qm = _AUDIT_QUOTE_LINE_RE.match(joined)
+            if qm:
+                quote, meta = _audit_split_quote_meta(qm.group(2))
+                cite = _audit_parse_cite(meta)
+                quotes.append({"n": int(qm.group(1)), "quote": quote, "cite": cite,
+                               "line": start, "line_end": i - 1, "raw": joined})
+            for k in range(start, i):
+                quote_lines.add(k)
+            continue
+        i += 1
+
+    sentences = []
+    order = 0
+    for i, line in enumerate(lines):
+        if ref_head is not None and ref_head <= i < ref_end:
+            continue
+        if i in quote_lines:
+            continue
+        rawline = line.strip()
+        if not rawline:
+            continue
+        if _AUDIT_HEADING_RE.match(line):
+            continue
+        if re.match(r"^\s*\|?[\s:|-]+\|?\s*$", line):
+            continue
+        if rawline.startswith("```"):
+            continue
+        if (_AUDIT_SOURCE_NOTE_RE.search(rawline)
+                or (("快速检索" in rawline or "深度检索" in rawline)
+                    and _AUDIT_STATS_RE.search(rawline))
+                or rawline.startswith("关键量证据：")):
+            continue
+        core = _audit_plain(rawline)
+        core = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", core)
+        for s, e in _sentence_spans(core):
+            raw_sent = core[s:e].strip()
+            if not raw_sent:
+                continue
+            sups = _audit_sup_numbers(raw_sent)
+            clean = _AUDIT_SUP_RE.sub("", raw_sent)
+            clean = _audit_plain(re.sub(r"\s+", " ", clean).strip())
+            if not clean:
+                continue
+            sentences.append({"text": clean, "raw": raw_sent, "refs": sups,
+                              "line": i, "order": order})
+            order += 1
+
+    return {"refs": refs, "refs_order": refs_order, "has_ref_block": has_ref_block,
+            "quotes": quotes, "sentences": sentences,
+            "no_data": _AUDIT_NO_DATA_RE.search(text) is not None,
+            "answer": text}
+
+
+def _audit_ref_tokens(text):
+    s = _audit_norm(_audit_plain(text))
+    out = set()
+    for w in re.findall(r"[a-z0-9][a-z0-9\-]{2,}", s):
+        if w not in STOP and not w.isdigit():
+            out.add(w)
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", s):
+        out.update(run[i:i + 2] for i in range(len(run) - 1))
+    return out
+
+
+def _audit_docs(db):
+    return [dict(r) for r in db.execute(
+        "SELECT id,title,authors,year,journal,doi,path FROM docs").fetchall()]
+
+
+def _audit_resolve_ref(ref_text, docs):
+    """参考文献条目 → docs：DOI 精确 → 题名 token 覆盖 → 作者+年份。"""
+    raw = _audit_plain(ref_text or "")
+    for doi in _DOI_RE.findall(raw):
+        d_norm = doi.rstrip(".,;").lower()
+        for d in docs:
+            if str(d.get("doi") or "").strip().lower() == d_norm:
+                return {"doc": d, "how": "doi"}
+    low = _audit_norm(raw)
+    ref_tokens = _audit_ref_tokens(raw)
+    best = (0.0, None)
+    for d in docs:
+        title = str(d.get("title") or "")
+        tokens = _audit_ref_tokens(title)
+        if len(tokens) < 4:
+            continue
+        hit = sum(1 for t in tokens if t in ref_tokens)
+        cov = hit / float(len(tokens))
+        if cov >= 0.6 and cov > best[0]:
+            best = (cov, d)
+    if best[1] is not None:
+        return {"doc": best[1], "how": "title"}
+    years = [int(y) for y in re.findall(r"\b((?:19|20)\d{2})\b", raw)]
+    if years:
+        candidates = []
+        for d in docs:
+            if d.get("year") not in years:
+                continue
+            auth_tokens = [t for t in re.findall(r"[A-Za-z]{3,}", str(d.get("authors") or ""))
+                           if t.lower() not in STOP]
+            score = sum(1 for t in auth_tokens if re.search(
+                r"(?<![A-Za-z])" + re.escape(t) + r"(?![A-Za-z])", raw, re.I))
+            if score:
+                candidates.append((score, d))
+        if candidates:
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            return {"doc": candidates[0][1], "how": "author_year"}
+    return None
+
+
+def _audit_doc_chunks(db, doc_id, cache):
+    if doc_id in cache:
+        return cache[doc_id]
+    rows = db.execute(
+        "SELECT id,seq,section,text,page_start,page_end,para_start,para_end,weight "
+        "FROM chunks WHERE doc_id=? ORDER BY seq", (doc_id,)).fetchall()
+    chunks = [dict(r) for r in rows]
+    cache[doc_id] = chunks
+    return chunks
+
+
+def _audit_all_texts(db, cache):
+    """全库文本缓存（只在目标篇找不到时才懒加载，用于区分挂错/缺席）。"""
+    if "all_texts" in cache:
+        return cache["all_texts"]
+    by = {}
+    rows = db.execute(
+        "SELECT doc_id,seq,section,text,page_start,page_end FROM chunks "
+        "WHERE weight > 0 ORDER BY doc_id, seq").fetchall()
+    for r in rows:
+        by.setdefault(int(r["doc_id"]), []).append(dict(r))
+    cache["all_texts"] = by
+    cache["all_raw"] = {
+        did: "\n".join(c.get("text") or "" for c in chunks)
+        for did, chunks in by.items()
+    }
+    cache["all_norm"] = {
+        did: _audit_norm(txt) for did, txt in cache["all_raw"].items()
+    }
+    return by
+
+
+def _audit_similarity(qn, cn):
+    if not qn or not cn:
+        return 0.0, 0
+    sm = difflib.SequenceMatcher(None, qn, cn, autojunk=False)
+    blocks = sm.get_matching_blocks()
+    total = sum(b.size for b in blocks)
+    longest = max([b.size for b in blocks] + [0])
+    return min(1.0, total / float(len(qn))), longest
+
+
+def _audit_chunk_info(idx, ch):
+    page = None
+    if ch.get("page_start") is not None:
+        page = [ch.get("page_start"), ch.get("page_end")]
+    return {"chunk_index": idx, "seq": ch.get("seq"), "section": ch.get("section"),
+            "page": page}
+
+
+def _audit_locate_quote(quote, chunks):
+    """只在这一篇的 chunks 里找逐字命中；找不到时算覆盖率。"""
+    qn = _audit_norm(quote)
+    if not qn or not chunks:
+        return {"kind": "none", "ratio": 0.0, "best": None, "longest": 0}
+    for idx, ch in enumerate(chunks):
+        cn = _audit_norm(ch.get("text") or "")
+        if qn in cn:
+            info = _audit_chunk_info(idx, ch)
+            return {"kind": "exact", "ratio": 1.0, "best": info,
+                    "longest": len(qn), "pos": cn.find(qn)}
+    best = None
+    best_ratio, best_longest = 0.0, 0
+    q_tokens = _audit_ref_tokens(quote)
+    for idx, ch in enumerate(chunks):
+        cn = _audit_norm(ch.get("text") or "")
+        if not cn:
+            continue
+        # 轻量粗筛：一个共享实词都没有的块不可能承载这句原句。
+        if q_tokens and not any(t in cn for t in q_tokens):
+            continue
+        ratio, longest = _audit_similarity(qn, cn)
+        if (ratio, longest) > (best_ratio, best_longest):
+            best_ratio, best_longest = ratio, longest
+            best = _audit_chunk_info(idx, ch)
+    min_longest = max(6, min(24, int(len(qn) * 0.15)))
+    if best is not None and best_ratio >= 0.85 and best_longest >= min_longest:
+        return {"kind": "edited", "ratio": round(best_ratio, 3), "best": best,
+                "longest": best_longest}
+    return {"kind": "none", "ratio": round(best_ratio, 3), "best": best,
+            "longest": best_longest}
+
+
+def _audit_context(chunks, idx, depth):
+    n = len(chunks)
+    if idx is None or idx < 0 or idx >= n:
+        return {"depth": depth, "blocks": 0, "chars": 0, "indices": []}
+    if depth == "block":
+        idxs = list(range(max(0, idx - 1), min(n, idx + 2)))
+    elif depth == "section":
+        sec = chunks[idx].get("section")
+        same = [i for i, c in enumerate(chunks) if c.get("section") == sec]
+        if len(same) > 40:
+            idxs = list(range(max(0, idx - 20), min(n, idx + 21)))
+        else:
+            idxs = same
+    else:
+        idxs = list(range(n))
+    return {"depth": depth, "blocks": len(idxs),
+            "chars": sum(len(chunks[i].get("text") or "") for i in idxs),
+            "indices": idxs}
+
+
+def _audit_source_window(chunk_text, quote):
+    """命中块内最像 quote 的句子 + 前一句（推断/否定/条件都按这个小窗口判）。"""
+    qn = _audit_norm(quote)
+    text = chunk_text or ""
+    spans = _sentence_spans(text)
+    if not spans:
+        return {"sentence": text.strip(), "window": [text.strip()], "index": 0}
+    best = (-1.0, -1)
+    for i, (s, e) in enumerate(spans):
+        pn = _audit_norm(text[s:e])
+        if qn and qn in pn:
+            best = (9.0, i)
+            break
+        ratio, _ = _audit_similarity(qn, pn)
+        if ratio > best[0]:
+            best = (ratio, i)
+    i = best[1] if best[1] >= 0 else 0
+    s0, e0 = spans[i]
+    win = []
+    if i > 0:
+        s1, e1 = spans[i - 1]
+        win.append(text[s1:e1].strip())
+    win.append(text[s0:e0].strip())
+    return {"sentence": text[s0:e0].strip(), "window": win, "index": i}
+
+
+def _audit_slots(text):
+    text = str(text or "")
+    return {
+        "temperature": bool(re.search(r"\d+(?:\.\d+)?\s*(?:°C|℃|K\b)", text)),
+        "atmosphere": bool(_AUDIT_ATMOS_RE.search(text)),
+        "substrate": bool(_AUDIT_SUBSTRATE_RE.search(text)),
+        "method": bool(_AUDIT_METHOD_RE.search(text)),
+    }
+
+
+def _audit_topic_terms(text):
+    return _audit_ref_tokens(text)
+
+
+def _audit_number_checks(sentence, doc_texts, all_docs=None, unit_cache=None):
+    """返回 (missing, found_elsewhere)；数字+单位在 cited docs 的全文里逐个核对。"""
+    missing, elsewhere = [], []
+    vals = _unit_measures(sentence or "")
+    for unit, lo, hi, _pos in vals:
+        ends = [lo] if abs(hi - lo) < 1e-12 else [lo, hi]
+        for v in ends:
+            found = any(_same_number(t, v, unit) for t in doc_texts)
+            if found:
+                continue
+            # 数值在文中出现但单位在表头：只记 info，不冒充错误（留给上层渲染）。
+            where = []
+            for did, text in (all_docs or {}).items():
+                if _same_number(text, v, unit):
+                    where.append(did)
+            if where:
+                elsewhere.append({"value": v, "unit": _canon_unit(unit),
+                                  "doc_ids": sorted(where)})
+            else:
+                missing.append({"value": v, "unit": _canon_unit(unit)})
+    return missing, elsewhere
+
+
+def _audit_author_cite_match(cited, authors):
+    cited = str(cited or "").strip()
+    if not cited:
+        return True
+    cited = re.sub(r"^(?:et\s+al\.?|等)[,\s]*", "", cited, flags=re.I).strip()
+    authors = str(authors or "")
+    if not authors:
+        return True
+    for part in re.split(r"[;；,，]", authors):
+        part = part.strip()
+        if not part:
+            continue
+        if cited.lower() in part.lower():
+            return True
+        last = part.split()[-1] if part.split() else part
+        if cited.lower() == last.lower():
+            return True
+        if _author_name_match(part, cited):
+            return True
+    return False
+
+
+def _audit_ref_map(refs):
+    """宿主传来的 refs：{n:{doc_id,seq}}（也容忍 list[2]）。"""
+    out = {}
+    if not isinstance(refs, dict):
+        return out
+    for k, v in refs.items():
+        try:
+            n = int(k)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(v, dict):
+            out[n] = v
+        elif isinstance(v, (list, tuple)) and len(v) >= 2:
+            out[n] = {"doc_id": v[0], "seq": v[1]}
+    return out
+
+
+def _audit_pair_quotes(parsed):
+    """按文档位置配对：结论句 → 其后最近的同号引用块（反向：块取最近的前句）。"""
+    for q in parsed["quotes"]:
+        cands = [s for s in parsed["sentences"]
+                 if q["n"] in s["refs"] and s["line"] <= q["line"]]
+        q["paired"] = max(cands, key=lambda s: (s["line"], s["order"])) if cands else None
+    return parsed
+
+
+def _audit_other_exact(qn, all_texts, all_norm, exclude_id=None):
+    for did, txt in all_norm.items():
+        if exclude_id is not None and int(did) == int(exclude_id):
+            continue
+        if qn in txt:
+            seq = None
+            section = None
+            for ch in all_texts.get(did, []):
+                if qn in _audit_norm(ch.get("text") or ""):
+                    seq = ch.get("seq")
+                    section = ch.get("section")
+                    break
+            return {"doc_id": int(did), "seq": seq, "section": section}
+    return None
+
+
+def _audit_graft(qn, target_norm, all_norm, target_id):
+    """18 字符窗口（含数字或 ≥4 词）本文没有、别篇逐字有 → 两篇缝一句。"""
+    if len(qn) < 18:
+        return None
+    seen = set()
+    for start in range(0, len(qn) - 18 + 1, 6):
+        seg = qn[start:start + 18].strip()
+        if not seg or seg in seen:
+            continue
+        seen.add(seg)
+        if not (re.search(r"\d", seg) or len(re.findall(r"[a-z]{2,}", seg)) >= 4):
+            continue
+        if target_norm and seg in target_norm:
+            continue
+        for did, txt in all_norm.items():
+            if target_id is not None and int(did) == int(target_id):
+                continue
+            if seg in txt:
+                return {"segment": seg, "doc_id": int(did)}
+    return None
+
+
+def _audit_splice(qn, all_norm):
+    """原句整体查无，但前后两半能在别处找到（跨篇或同篇不同段）。"""
+    if len(qn) < 40:
+        return None
+    # 切点不能只取中点：同篇跨段/跨篇拼接时接缝不在正中间。只试空白处，限 24 个
+    # （每半至少 18 字符），避免长句把审计拖成全库 O(n²) 搜索。
+    lo, hi = int(len(qn) * 0.25), int(len(qn) * 0.75)
+    spaces = [m.start() for m in re.finditer(r"\s+", qn) if lo <= m.start() <= hi]
+    if len(spaces) > 24:
+        step = len(spaces) / 24.0
+        spaces = [spaces[int(i * step)] for i in range(24)]
+    for sp in spaces:
+        left, right = qn[:sp].strip(), qn[sp:].strip()
+        if len(left) < 18 or len(right) < 18:
+            continue
+        ldocs = sorted(int(did) for did, txt in all_norm.items() if left in txt)
+        if not ldocs:
+            continue
+        rdocs = sorted(int(did) for did, txt in all_norm.items() if right in txt)
+        if ldocs and rdocs:
+            return {"left_docs": ldocs, "right_docs": rdocs}
+    return None
+
+
+def _audit_report_md(result):
+    def _esc(s):
+        return str(s or "").replace("|", "\\|").replace("\n", " ").strip()
+
+    lines = ["## 信息验证（按参考文献查表 → 回读原文）", "",
+             "| # | 原句 | 查表落点（重读深度） | 判定 | 依据 |",
+             "|---|---|---|---|---|"]
+    for c in result.get("checks", []):
+        res = c.get("resolved")
+        loc = c.get("locate") or {}
+        ctx = c.get("context") or {}
+        if res:
+            where = "doc%s#%s §%s · 读 %s 块/%s 字" % (
+                res.get("doc_id"), loc.get("seq") if loc.get("seq") is not None else "-",
+                loc.get("section") or "?", ctx.get("blocks", 0), ctx.get("chars", 0))
+        else:
+            where = "未解析"
+        findings = c.get("findings") or []
+        sevs = [f.get("sev") for f in findings]
+        if "fail" in sevs:
+            verdict = "✗ 需修正"
+        elif "warn" in sevs:
+            verdict = "⚠ 存疑"
+        else:
+            verdict = "✓ 通过"
+        basis = []
+        for f in findings:
+            if f.get("sev") == "info" and not f.get("message"):
+                continue
+            msg = f.get("label") or f.get("code")
+            if f.get("message"):
+                msg += "：" + str(f.get("message"))
+            basis.append(msg)
+        if not basis:
+            basis.append("逐字命中（覆盖率 1.00）" if loc.get("kind") == "exact" else "无异常")
+        lines.append("| [%s] | %s | %s | %s | %s |" % (
+            c.get("n"), _esc(str(c.get("quote") or "")[:120]),
+            _esc(where), verdict, _esc("；".join(basis)[:240])))
+    s = result.get("summary") or {}
+    lines.append("")
+    lines.append("**结论**：%d 条引用 → 通过 %d / 存疑 %d / 需修正 %d（%s）" % (
+        s.get("quotes", 0), s.get("ok", 0), s.get("warn", 0), s.get("fail", 0),
+        str(s.get("verdict") or "").upper()))
+    extra = []
+    for group, items in (("引用完整性", result.get("integrity") or []),
+                         ("格式", result.get("format") or [])):
+        for f in items:
+            if not isinstance(f, dict):
+                continue
+            mark = {"fail": "✗", "warn": "⚠", "info": "ℹ"}.get(f.get("sev"), "-")
+            msg = "`%s` %s" % (f.get("code"), f.get("message") or "")
+            extra.append("- %s %s" % (mark, msg.strip()))
+    if extra:
+        lines.append("")
+        lines.append("**引用完整性与格式**")
+        lines.extend(extra)
+    return "\n".join(lines)
+
+
+def _audit_answer(db, answer, depth="section", refs=None):
+    t0 = time.time()
+    parsed = _audit_pair_quotes(_audit_parse_answer(answer))
+    docs = _audit_docs(db)
+    resolved = {
+        n: _audit_resolve_ref((info or {}).get("text"), docs)
+        for n, info in parsed["refs"].items()
+    }
+    ref_map = _audit_ref_map(refs)
+    integrity, fmt = [], []
+    used_nums = set()
+    reported_sup = set()
+    for n in parsed["refs_order"]:
+        if resolved.get(n) is None:
+            integrity.append(_audit_finding(
+                "ref_unresolved", "[%d] 未在库内查到（DOI/题名/作者+年份均未命中）" % n,
+                n=n, ref=(parsed["refs"].get(n) or {}).get("text", "")[:240]))
+    for q in parsed["quotes"]:
+        used_nums.add(q["n"])
+        if q["n"] not in parsed["refs"]:
+            integrity.append(_audit_finding(
+                "quote_without_ref", "引用块 [%d] 没有对应参考文献条目" % q["n"], n=q["n"]))
+    for s in parsed["sentences"]:
+        for n in s.get("refs") or []:
+            used_nums.add(n)
+            if n not in parsed["refs"] and n not in reported_sup:
+                reported_sup.add(n)
+                integrity.append(_audit_finding(
+                    "sup_without_ref", "正文上标 %s 没有对应参考文献条目" % n, n=n))
+    for n in parsed["refs_order"]:
+        if n not in used_nums:
+            integrity.append(_audit_finding(
+                "ref_not_used", "参考文献 [%d] 未被正文或引用块使用" % n, n=n))
+    if parsed["no_data"]:
+        fmt.append(_audit_finding("no_data_declared", "答案声明库内无资料；无需参考文献属合法形态"))
+    elif not parsed["has_ref_block"]:
+        fmt.append(_audit_finding("no_ref_block", "缺少 `## 参考文献` 块"))
+    if not _AUDIT_SOURCE_NOTE_RE.search(parsed["answer"]):
+        fmt.append(_audit_finding("no_source_note", "缺少 source_note 来源说明"))
+    if not _AUDIT_STATS_RE.search(parsed["answer"]):
+        fmt.append(_audit_finding("no_stats_line", "缺少 stats_line（含检索耗时）"))
+    bracket_seen = set()
+    for s in parsed["sentences"]:
+        if re.search(r"\[\d+\]", s.get("raw") or "") and s["line"] not in bracket_seen:
+            bracket_seen.add(s["line"])
+            fmt.append(_audit_finding(
+                "bracket_citation", "正文使用了 `[n]`，应写上标 (¹²)；`[n]` 只留给引用块与参考文献"))
+    for q in parsed["quotes"]:
+        cite = q.get("cite") or {}
+        if not (cite.get("author") or cite.get("year")):
+            fmt.append(_audit_finding("cite_missing", "引用块 [%d] 缺 cite（作者/年份）" % q["n"],
+                                      n=q["n"]))
+
+    doc_cache, all_cache = {}, {}
+    checks = []
+    by_sentence = {}
+    mismatch_seen = set()
+
+    def _doc_text(doc_id):
+        chunks = _audit_doc_chunks(db, doc_id, doc_cache)
+        return "\n".join(c.get("text") or "" for c in chunks)
+
+    for q in parsed["quotes"]:
+        n = q["n"]
+        res = resolved.get(n)
+        target = res.get("doc") if res else None
+        target_id = int(target["id"]) if target else None
+        chunks = _audit_doc_chunks(db, target_id, doc_cache) if target_id is not None else []
+        loc = _audit_locate_quote(q["quote"], chunks) if target_id is not None else {
+            "kind": "none", "ratio": 0.0, "best": None, "longest": 0}
+        best = loc.get("best") if isinstance(loc.get("best"), dict) else None
+        idx = best.get("chunk_index") if best else None
+        ratio = float(loc.get("ratio") or 0.0)
+        qn = _audit_norm(q["quote"])
+        findings = []
+        if loc.get("kind") == "exact":
+            pass
+        elif loc.get("kind") == "edited":
+            findings.append(_audit_finding(
+                "quote_edited", "该篇内覆盖率 %.3f（不是逐字原句）" % ratio,
+                ratio=round(ratio, 3)))
+        else:
+            findings.append(_audit_finding(
+                "quote_unverified", "该篇内无逐字命中（最高覆盖 %.3f）" % ratio,
+                ratio=round(ratio, 3)))
+
+        if loc.get("kind") == "none":
+            all_texts = _audit_all_texts(db, all_cache)
+            all_norm = all_cache["all_norm"]
+            other = _audit_other_exact(qn, all_texts, all_norm, target_id)
+            if other is not None:
+                if target is not None:
+                    findings.append(_audit_finding(
+                        "misattributed", "本文找不到，但在 doc %s%s 有逐字原句" % (
+                            other.get("doc_id"),
+                            (" #%s" % other.get("seq")) if other.get("seq") is not None else ""),
+                        doc_id=other.get("doc_id"), seq=other.get("seq")))
+            elif target is not None:
+                target_norm = all_norm.get(target_id) or _audit_norm(_doc_text(target_id))
+                graft = _audit_graft(qn, target_norm, all_norm, target_id)
+                if graft:
+                    findings.append(_audit_finding(
+                        "quote_grafted", "18 字符片段来自他篇 doc %s：%s" % (
+                            graft.get("doc_id"), graft.get("segment")[:60]),
+                        doc_id=graft.get("doc_id")))
+                else:
+                    splice = _audit_splice(qn, all_norm)
+                    if splice:
+                        findings.append(_audit_finding(
+                            "quote_spliced",
+                            "前后两半分别出现（doc %s / doc %s）" % (
+                                splice.get("left_docs"), splice.get("right_docs"))))
+                    else:
+                        findings.append(_audit_finding("quote_absent", "本文与其他文献都没有这条原句"))
+            else:
+                findings.append(_audit_finding("quote_absent", "库内任何一篇都没有这条原句"))
+
+        cite = q.get("cite") or {}
+        if target is not None:
+            if cite.get("year") and target.get("year") is not None \
+                    and int(cite["year"]) != int(target["year"]):
+                findings.append(_audit_finding(
+                    "cite_year_mismatch", "引用块写 %s，库内是 %s" % (cite["year"], target["year"])))
+            if cite.get("author") and not _audit_author_cite_match(cite["author"], target.get("authors")):
+                findings.append(_audit_finding(
+                    "cite_author_mismatch", "引用块首作者「%s」与库内不符" % cite["author"]))
+            if cite.get("section") and best is not None and best.get("section") is not None:
+                cs = _audit_norm(cite["section"]).lstrip("§").strip()
+                ss = _audit_norm(best.get("section") or "")
+                if cs and ss and cs != ss:
+                    findings.append(_audit_finding(
+                        "section_drift", "引用块写 §%s，实际命中 §%s" % (cite["section"], best.get("section"))))
+            exp = ref_map.get(n)
+            actual_seq = best.get("seq") if best else None
+            if exp is not None and (n, target_id, actual_seq) not in mismatch_seen:
+                exp_id = exp.get("doc_id")
+                exp_seq = exp.get("seq")
+                bad_id = (exp_id is not None and int(exp_id) != int(target_id))
+                bad_seq = (exp_seq is not None and actual_seq is not None
+                           and int(exp_seq) != int(actual_seq))
+                if bad_id or bad_seq:
+                    mismatch_seen.add((n, target_id, actual_seq))
+                    integrity.append(_audit_finding(
+                        "ref_mismatch", "[%d] 的 evidence 指向 doc %s seq %s，查表落到 doc %s seq %s" % (
+                            n, exp.get("doc_id"), exp.get("seq"), target_id, actual_seq),
+                        n=n))
+
+        paired = q.get("paired")
+        if paired is not None and target is not None and idx is not None:
+            sw = _audit_source_window(chunks[idx].get("text") or "", q["quote"])
+            source_sent = sw.get("sentence") or ""
+            window = sw.get("window") or [source_sent]
+            window_text = " ".join(x for x in window if x)
+            claim = paired.get("text") or ""
+            ans_topics = _audit_topic_terms(claim)
+            modal_sents = [x for x in window
+                           if _AUDIT_HEDGE_RE.search(x or "")
+                           and not _AUDIT_SUMMARY_START_RE.match(x or "")]
+            if modal_sents and not _AUDIT_HEDGE_RE.search(claim):
+                src_topics = set()
+                for x in modal_sents:
+                    src_topics |= _audit_topic_terms(x)
+                if len(ans_topics & src_topics) >= 2:
+                    findings.append(_audit_finding(
+                        "inference_leak", "原文含推断措辞；回答句没有对冲词"))
+            if _AUDIT_NEG_RE.search(source_sent) and not _AUDIT_NEG_RE.search(claim):
+                if len(ans_topics & _audit_topic_terms(source_sent)) >= 2:
+                    findings.append(_audit_finding(
+                        "polarity_flip", "原文否定/排除，回答写成肯定"))
+            src_slots = _audit_slots(window_text)
+            ans_slots = _audit_slots(claim)
+            dropped = [k for k, v in src_slots.items() if v and not ans_slots.get(k)]
+            if len(dropped) >= 2:
+                findings.append(_audit_finding(
+                    "condition_dropped", "回答缺原文条件槽：%s" % "、".join(
+                        {"temperature": "温度", "atmosphere": "气氛",
+                         "substrate": "衬底", "method": "方法"}[k] for k in dropped),
+                    slots=dropped))
+            if _AUDIT_OVERREACH_RE.search(claim) and not _AUDIT_OVERREACH_RE.search(window_text):
+                findings.append(_audit_finding(
+                    "claim_overreach", "回答用了评价/绝对化措辞，原文窗口没有对应表述"))
+
+        res_out = None
+        if res and target is not None:
+            res_out = {
+                "doc_id": int(target["id"]), "how": res.get("how"),
+                "title": target.get("title"), "authors": target.get("authors"),
+                "year": target.get("year"), "journal": target.get("journal"),
+                "doi": target.get("doi"),
+            }
+        locate_out = {
+            "kind": loc.get("kind"), "ratio": round(ratio, 3),
+            "seq": best.get("seq") if best else None,
+            "section": best.get("section") if best else None,
+            "page": best.get("page") if best else None,
+        }
+        ctx_out = _audit_context(chunks, idx, depth) if chunks and idx is not None else {
+            "depth": depth, "blocks": 0, "chars": 0, "indices": []}
+        ck = {"n": n, "quote": q["quote"], "resolved": res_out,
+              "locate": locate_out,
+              "context": {"depth": ctx_out.get("depth"), "blocks": ctx_out.get("blocks"),
+                          "chars": ctx_out.get("chars")},
+              "findings": findings}
+        if paired is not None:
+            ck["claim"] = paired.get("text")
+            by_sentence.setdefault(paired.get("order"), ck)
+        checks.append(ck)
+
+    uncited = [s.get("text") for s in parsed["sentences"] if not (s.get("refs") or [])][:20]
+    unsourced_numbers = []
+    for s in parsed["sentences"]:
+        claim = s.get("text") or ""
+        if not _unit_measures(claim or ""):
+            continue
+        cited_docs = []
+        for n in s.get("refs") or []:
+            res = resolved.get(n)
+            if res and res.get("doc"):
+                did = int(res["doc"]["id"])
+                if did not in [int(x.get("id")) for x in cited_docs]:
+                    cited_docs.append(res["doc"])
+        _audit_all_texts(db, all_cache)
+        all_raw = all_cache.get("all_raw") or {}
+        if cited_docs:
+            doc_texts = [_doc_text(int(d["id"])) for d in cited_docs]
+            missing, elsewhere = _audit_number_checks(claim, doc_texts, all_raw)
+            bad = list(missing) + list(elsewhere)
+            if bad:
+                parts = []
+                for b in missing:
+                    parts.append("%s %s 在本文找不到" % (_fmt_num(b["value"]), b["unit"]))
+                for b in elsewhere:
+                    parts.append("%s %s 在本文找不到，但出现在 doc %s" % (
+                        _fmt_num(b["value"]), b["unit"], b["doc_ids"]))
+                fnd = _audit_finding("number_absent", "；".join(parts)[:300])
+                ck = by_sentence.get(s.get("order"))
+                if ck is not None:
+                    ck["findings"].append(fnd)
+                else:
+                    fmt.append(fnd)
+        else:
+            missing, _ = _audit_number_checks(claim, [], all_raw)
+            if missing:
+                vals = ["%s %s" % (_fmt_num(b["value"]), b["unit"]) for b in missing]
+                fnd = _audit_finding("unsourced_number", "无编号断言里的数字库内找不到：%s" % "、".join(vals))
+                fmt.append(fnd)
+                unsourced_numbers.append({"claim": claim, "values": missing})
+
+    # 数字检查可能改写了 checks 的 findings；这里再算 summary。
+    all_findings = []
+    for c in checks:
+        all_findings.extend(c.get("findings") or [])
+    all_findings.extend(integrity)
+    all_findings.extend(fmt)
+    by_code = {}
+    for f in all_findings:
+        code = f.get("code")
+        by_code[code] = by_code.get(code, 0) + 1
+    ok = warn = fail = 0
+    for c in checks:
+        sevs = {f.get("sev") for f in (c.get("findings") or [])}
+        if "fail" in sevs:
+            fail += 1
+        elif "warn" in sevs:
+            warn += 1
+        else:
+            ok += 1
+    if any(f.get("sev") == "fail" for f in all_findings):
+        verdict = "fail"
+    elif any(f.get("sev") == "warn" for f in all_findings):
+        verdict = "warn"
+    else:
+        verdict = "pass"
+    summary = {"quotes": len(checks), "ok": ok, "warn": warn, "fail": fail,
+               "by_code": by_code, "verdict": verdict}
+    out = {"mode": "answer", "depth": depth, "checks": checks,
+           "integrity": integrity, "format": fmt,
+           "uncited_claims": uncited, "unsourced_numbers": unsourced_numbers,
+           "summary": summary, "ms": round((time.time() - t0) * 1000)}
+    out["report_md"] = _audit_report_md(out)
+    return out
+
 def cmd_verify(req):
     """逐条核对 claim 在库内的支持度 —— P1-A：把"回查原句"变成一次显式调用。
 
@@ -6521,13 +7567,33 @@ def cmd_verify(req):
       mismatch     语境词在库内，但这个数在库内找不到（或同单位数值对不上）
       not_found    语境与数字都没有
     """
+    answer = req.get("answer")
+    if answer is not None and not isinstance(answer, str):
+        return {"ok": False, "error": "answer 必须是 markdown 字符串"}
     claims = req.get("claims")
     if isinstance(claims, str):
         claims = [claims]
     claims = [c.strip() for c in (claims or []) if isinstance(c, str) and c.strip()]
+    if isinstance(answer, str) and answer.strip():
+        if claims:
+            return {"ok": False, "error": "answer 与 claims 互斥：一次只给一个"}
+        depth = str(req.get("depth") or "section").strip().lower()
+        if depth not in ("block", "section", "doc"):
+            return {"ok": False,
+                    "error": "depth 只支持 block / section / doc；收到 %r" % req.get("depth")}
+        refs = req.get("refs")
+        if refs is not None and not isinstance(refs, dict):
+            return {"ok": False, "error": "refs 需要 {n:{doc_id,seq}} 形式的对象"}
+        db = connect(req.get("kb_root") or ".kb")
+        try:
+            out = _audit_answer(db, answer, depth, refs)
+        finally:
+            db.close()
+        out["ok"] = True
+        return out
     claims = claims[:KB_VERIFY_MAX_CLAIMS]
     if not claims:
-        return {"ok": False, "error": "claims is required（字符串或字符串数组）"}
+        return {"ok": False, "error": "claims 或 answer 必填（二选一）"}
     top_k = min(max(int(req.get("top_k") or 3), 1), 5)
     t0 = time.time()
     db = connect(req.get("kb_root") or ".kb")
@@ -7065,7 +8131,7 @@ def cmd_stats(req):
         blind_missing = sum(1 for m in missing_rows if m["id"] and m["file"] and
                             any(str(m["file"]) == Path(p).name for p in blind_paths))
         rows = db.execute(
-            "SELECT path,title,authors,year,kind,chunk_count,indexed_at "
+            "SELECT id,path,title,authors,year,kind,chunk_count,indexed_at "
             "FROM docs ORDER BY indexed_at DESC LIMIT 20").fetchall()
         cache_rows = db.execute("SELECT COUNT(*) AS n FROM cache").fetchone()["n"]
         # 插图索引：多少张、覆盖多少篇（0 表示还没跑过 figures —— 那时检索结果不会挂图）
@@ -7150,7 +8216,7 @@ def cmd_stats(req):
             "files": fig_rows, "docs": fig_docs, "dir": fig_dir,
         },
         "recent": [{
-            "file": Path(r["path"]).name, "path": r["path"], "title": r["title"],
+            "doc_id": r["id"], "file": Path(r["path"]).name, "path": r["path"], "title": r["title"],
             "authors": r["authors"], "year": r["year"], "kind": r["kind"],
             "chunks": r["chunk_count"], "indexed_at": r["indexed_at"],
         } for r in rows],
@@ -7204,7 +8270,7 @@ def cmd_reload(req):
 def _find_zotero_db(explicit):
     import glob
     if explicit:
-        p = Path(explicit)
+        p = Path(os.path.expanduser(str(explicit)))
         return str(p) if p.is_file() else None
     for c in [os.path.expanduser("~/Zotero/zotero.sqlite"),
               os.path.expanduser("~/Documents/Zotero/zotero.sqlite")]:
@@ -7737,7 +8803,13 @@ def cmd_clear(req):
     if req.get("confirm") is not True:
         return {"ok": False,
                 "error": "清空全部文献是破坏性操作且不可恢复：请显式传 confirm: true 确认"}
-    db = connect(req.get("kb_root") or ".kb")
+    kb_root = req.get("kb_root") or ".kb"
+    active_jobs = _active_job_ids(kb_root)
+    if active_jobs:
+        return {"ok": False, "active_jobs": active_jobs,
+                "error": "有后台任务正在运行（%s），已拒绝清库；请等待 kb_status 显示任务结束后再清空，"
+                         "避免后台任务在清库后继续写入。" % ", ".join(active_jobs)}
+    db = connect(kb_root)
     try:
         docs_n = db.execute("SELECT COUNT(*) AS n FROM docs").fetchone()["n"]
         chunks_n = db.execute("SELECT COUNT(*) AS n FROM chunks").fetchone()["n"]
@@ -8471,6 +9543,24 @@ def _browser_channel_unavailable(n=0):
 # 下载由**另一个** agent/进程（子代理、后台 job）用 queue_run 排干，下完直接入库。
 # 队列文件放在 kb_root 下，跨会话、跨进程可见；状态与 fetch 的跳过表互补（各管一件事）。
 FETCH_QUEUE_FILE = "download-queue.json"
+_QUEUE_STALE_S = _env_float("KB_QUEUE_STALE_S", 3600.0)
+_JOB_STALE_S = _env_float("KB_JOB_STALE_S", 3600.0)
+
+
+def _stamp_age_seconds(stamp):
+    """解析队列里 'YYYY-MM-DDTHH:MM:SS' 的本地时间；解析不了返回 None。"""
+    try:
+        return max(0.0, (datetime.now() - datetime.strptime(str(stamp), "%Y-%m-%dT%H:%M:%S")).total_seconds())
+    except Exception:
+        return None
+
+
+def _fmt_age(seconds):
+    if seconds >= 3600:
+        return "%.1f 小时" % (seconds / 3600.0)
+    if seconds >= 60:
+        return "%.0f 分钟" % (seconds / 60.0)
+    return "%.0f 秒" % max(0.0, seconds)
 
 
 def _queue_path(root):
@@ -8568,6 +9658,15 @@ def cmd_queue_status(req):
     counts = {}
     for it in data["items"]:
         counts[it.get("status") or "?"] = counts.get(it.get("status") or "?", 0) + 1
+    stale_items = []
+    for it in data["items"]:
+        if it.get("status") != "running":
+            continue
+        age = _stamp_age_seconds(it.get("started"))
+        if age is not None and age > _QUEUE_STALE_S:
+            it["stale"] = True
+            it["age_s"] = round(age, 1)
+            stale_items.append(it)
     limit = int(req.get("limit") or 50)
     recent = sorted(data["items"], key=lambda x: x.get("added") or "")[-limit:]
     resp = {"ok": True, "queue": str(_queue_path(root)), "counts": counts,
@@ -8575,13 +9674,21 @@ def cmd_queue_status(req):
     # 旧条目里可能还留着"浏览器窗口里需要人工点一次"；若这台机器通道根本起不来，
     # 那句话就是把用户往一个不存在的窗口上引。队列状态里直接把话说清楚（2026-12-10）。
     human = [it for it in data["items"] if "人机验证" in str(it.get("error") or "")]
+    notes = []
     if human:
         meta = _browser_channel_unavailable(len(human))
         if meta:
             meta["hint"] = ("这 %d 条里的「去浏览器窗口点一次」在本机不成立（通道没起来，没有窗口）：%s"
                             % (len(human), meta["hint"]))
             resp["browser_channel"] = meta
-            resp["note"] = meta["reason"] + " → " + meta["hint"]
+            notes.append(meta["reason"] + " → " + meta["hint"])
+    if stale_items:
+        resp["stale_running"] = len(stale_items)
+        resp["stale_after_s"] = _QUEUE_STALE_S
+        notes.append("%d 条 running 已超过 %s无完成记录，疑似僵死；先确认下载进程是否已退出，再按 kb-download-worker 的手工恢复步骤处理（不会自动重置）"
+                     % (len(stale_items), _fmt_age(_QUEUE_STALE_S)))
+    if notes:
+        resp["note"] = " ".join(notes)
     return resp
 
 
@@ -8604,10 +9711,16 @@ def cmd_queue_run(req):
     _queue_update(root, _claim)
     if not claimed:
         st = cmd_queue_status({"kb_root": root, "limit": 5})
-        return {"ok": True, "claimed": 0, "note": "队列里没有 pending 条目", "counts": st["counts"]}
+        note = "队列里没有 pending 条目"
+        out = {"ok": True, "claimed": 0, "note": note, "counts": st["counts"]}
+        if st.get("stale_running"):
+            out["stale_running"] = st["stale_running"]
+            out["stale_after_s"] = st.get("stale_after_s")
+            out["note"] = note + "；另有 " + str(st["stale_running"]) + " 条 running 疑似僵死（见 kb_queue status）"
+        return out
 
     fetch_req = {"identifiers": claimed, "target_dir": target}
-    for k in ("network", "retry_skipped", "env"):
+    for k in ("network", "retry_skipped", "env", "budget_s"):
         if req.get(k) is not None:
             fetch_req[k] = req[k]
     if ingest:
@@ -8788,19 +9901,24 @@ def cmd_fetch(req):
     # 用户看到的是"每篇都失败"，还被错误文案引去点一个不存在的浏览器窗口。
     browser_meta = {"state": "not_needed", "reason": None, "hint": None,
                     "user_action_required": False}
-    if _browser_fetch_enabled() and budget.expired():
+    # 只补真失败项：deferred（status=skipped）不能被当失败去重试。
+    # 预算已经用尽时，只有在**确实有失败项**需要浏览器兜底时才报 skipped_budget；
+    # 否则“0 篇未尝试”的提示是假的（所有篇都已成功或本来就不需要浏览器）。
+    pending_browser = [f.get("id") for f in files
+                       if f.get("status") == "failed" and f.get("id") and f.get("id") != "?"]
+    if _browser_fetch_enabled() and pending_browser and budget.expired():
         # 总预算已用尽：不开浏览器（整条链里最贵的一步）。已下载的条目不受影响；
         # 未尝试的已在上面标成 deferred。**故意不动 browser_ok**：本轮失败结论不算数，
         # 否则被预算略过的篇会被写进 .fetch-skips.json，下次直接永久跳过。
-        browser_note = "浏览器兜底：总预算已用尽，未启动（%d 篇未尝试）" % deferred_n
+        why = ("总预算已用尽，浏览器兜底未启动（%d 篇失败待补，%d 篇未尝试）"
+               % (len(pending_browser), deferred_n))
+        browser_note = "浏览器兜底：" + why
         browser_meta = {"state": "skipped_budget",
-                        "reason": "总预算已用尽，浏览器兜底未启动（%d 篇未尝试）" % deferred_n,
+                        "reason": why,
                         "hint": "调大 budget_s（或去掉预算）重跑；也可以手动下载后 kb_ingest",
                         "user_action_required": False}
     elif _browser_fetch_enabled():
-        # 只补真失败项：deferred（status=skipped）不能被当失败去重试。
-        pending = [f.get("id") for f in files
-                   if f.get("status") == "failed" and f.get("id") and f.get("id") != "?"]
+        pending = pending_browser
         script_b = _node_browser_script()
         # 通道起不来的两种原因要分别说清楚：这不是"这次没过验证"，重试永远不会好。
         # 以前两者都静默落进"浏览器兜底：0 篇试过"，用户只会看到每篇都失败。
@@ -9003,7 +10121,7 @@ def cmd_fetch(req):
     if node_note:
         note += " " + node_note
     if browser_note:
-        note += " " + browser_note + "。"
+        note += " " + browser_note.rstrip("。") + "。"
     # Science 系列（AAAS，DOI 前缀 10.1126）即便在校园网也常要机构登录：
     # 给卡片一句"先手动登录一次"的下一步，而不是只留一个 403/验证失败。
     _sci_pending = [f for f in files
@@ -9806,6 +10924,29 @@ def _jobs_dir(kb_root):
     return Path(kb_root) / ".kb-jobs"
 
 
+def _active_job_ids(kb_root):
+    """未写出 result.json 且仍有新鲜进度的后台任务 id（用于拦截破坏性并发写）。"""
+    jdir = _jobs_dir(kb_root)
+    if not jdir.is_dir():
+        return []
+    now = time.time()
+    active = []
+    for jf in jdir.glob("*.job.json"):
+        job_id = jf.name[:-len(".job.json")]
+        if (jdir / (job_id + ".result.json")).exists():
+            continue
+        try:
+            stamps = [jf.stat().st_mtime]
+            pf = jdir / (job_id + ".progress.json")
+            if pf.exists():
+                stamps.append(pf.stat().st_mtime)
+        except OSError:
+            continue
+        if now - max(stamps) <= _JOB_STALE_S:
+            active.append(job_id)
+    return sorted(active)
+
+
 # job_id 由 uuid4().hex[:12] 生成：固定 12 位小写十六进制。查询入口据此校验，
 # 阻止含路径分隔/.. 段的 job_id 目录穿越读取库外 JSON（cmd_status 用 job_id 拼文件路径）。
 _JOB_ID_RE = None  # 惰性编译，避免 import 时开销
@@ -9945,14 +11086,33 @@ def cmd_status(req):
         # 会长时间零产出。job.json mtime 超过 1 小时仍无 result，视为可能崩溃/卡死。
         try:
             jf = jdir / (job_id + ".job.json")
-            age_h = (time.time() - jf.stat().st_mtime) / 3600 if jf.exists() else 0
+            stamps = []
+            if jf.exists():
+                stamps.append(jf.stat().st_mtime)
+            if pp.exists():
+                stamps.append(pp.stat().st_mtime)
+            if isinstance(prog, dict):
+                try:
+                    ts = float(prog.get("updated_at") or 0)
+                except (TypeError, ValueError):
+                    ts = 0.0
+                if ts > 0:
+                    stamps.append(ts)
+            age_s = max(0.0, time.time() - max(stamps)) if stamps else 0.0
         except Exception:
-            age_h = 0
+            age_s = 0.0
+        stale = age_s > _JOB_STALE_S
         note = ("任务运行中，请稍后重查（完成时返回 totals）"
-                if age_h < 1 else
-                "任务已超过 1 小时无更新，可能卡死或子进程已退出；可稍后再查，或检查任务日志后重试")
-        return {"ok": True, "job_id": job_id, "status": "running", "progress": prog,
-                "note": note}
+                if not stale else
+                "任务已超过 %s无进展，可能卡死或子进程已退出；可稍后再查，或检查任务日志后重试"
+                % _fmt_age(_JOB_STALE_S))
+        out = {"ok": True, "job_id": job_id, "status": "running", "progress": prog,
+               "note": note}
+        if stale:
+            out["stale"] = True
+            out["stale_after_s"] = _JOB_STALE_S
+            out["last_activity_age_s"] = round(age_s, 1)
+        return out
     return {"ok": True, "job_id": job_id, "status": "not_found",
             "note": "未找到该任务（job 目录: %s）" % jdir}
 
@@ -11292,6 +12452,7 @@ def cmd_serve():
             stdout.flush()
             continue
         rid = req.get("id")
+        command = req.get("command")
         handler = {"ingest": cmd_ingest, "ingest_async": cmd_ingest_async, "status": cmd_status,
                    "search": cmd_search, "rag": cmd_rag,
                    "verify": cmd_verify, "figures": cmd_figures,
@@ -11302,11 +12463,12 @@ def cmd_serve():
                    "websearch": cmd_websearch,
                    "reload": cmd_reload, "state": cmd_state,
                    "library": cmd_library,
-                   "models": cmd_models}.get(req.get("command"))
+                   "models": cmd_models}.get(command)
         try:
             if handler is None:
-                raise ValueError(f"unknown command: {req.get('command')}")
-            resp = handler(req.get("payload") or {})
+                raise ValueError(f"unknown command: {command}")
+            payload = _expand_req_paths(req.get("payload") or {})
+            resp = _invoke_logged(command, payload, handler)
             resp.setdefault("ok", True)
             resp["engine"] = VERSION
             out = {"id": rid, "ok": True, "response": resp}
@@ -15227,6 +16389,322 @@ def _ans_selfcheck(page: str) -> list:
 # ---------------------------------------------------------------- main
 
 
+_CALL_LOG_VERSION_DIR = "v1"
+_CALL_LOG_MAX_BYTES = 64 * 1024
+_CALL_LOG_MAX_GROUPS = 16
+_CALL_LOG_LOCK_WAIT_S = 0.005
+_CALL_LOG_FILE_RE = re.compile(r"^([0-9a-f]{16}-[0-9a-f]{16})(?:\.1)?\.csv$")
+_CALL_LOG_COMMAND_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_CALL_LOG_HOME_ROOT_COMMANDS = frozenset(("queue_add", "queue_status", "queue_run", "fetch"))
+_CALL_LOG_NO_ROOT_COMMANDS = frozenset(("reload", "websearch", "answer"))
+
+
+def _call_log_origin():
+    """Origin marker passed by the DSH plugin / MCP client; CLI is the default."""
+    for arg in sys.argv[1:]:
+        if arg == "--kb-origin=mcp":
+            return "m"
+        if arg == "--kb-origin=dsh":
+            return "d"
+    return "c"
+
+
+def _call_log_norm_path(value):
+    path = os.path.realpath(os.path.abspath(os.path.expanduser(os.fspath(value))))
+    if os.name == "nt":
+        path = os.path.normcase(path)
+    return path
+
+
+def _call_log_scope_root(command, req):
+    """Effective library root for grouping; never stored in clear text."""
+    if command in _CALL_LOG_NO_ROOT_COMMANDS:
+        return ""
+    raw = req.get("kb_root") if isinstance(req, dict) else None
+    if isinstance(raw, str) and raw.strip():
+        value = raw.strip()
+    elif command in _CALL_LOG_HOME_ROOT_COMMANDS:
+        value = str(Path.home() / ".kb-rag")
+    else:
+        value = ".kb"
+    try:
+        return _call_log_norm_path(value)
+    except Exception:
+        return ""
+
+
+def _call_log_digest(value, key):
+    return hashlib.blake2s(value.encode("utf-8", "surrogatepass"), key=key, digest_size=8).hexdigest()
+
+
+def _call_log_ensure_dir(path):
+    missing = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for item in reversed(missing):
+        try:
+            os.mkdir(item, 0o700)
+        except FileExistsError:
+            pass
+
+
+@contextlib.contextmanager
+def _call_log_lock(log_dir):
+    """Bounded best-effort exclusive lock. Never hold it during engine work."""
+    fd = None
+    try:
+        fd = os.open(str(log_dir / ".lock"),
+                     os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        deadline = time.monotonic() + _CALL_LOG_LOCK_WAIT_S
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    if os.fstat(fd).st_size == 0:
+                        os.write(fd, b"\0")
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.0005)
+        try:
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _call_log_key(log_dir):
+    path = log_dir / ".key"
+    try:
+        key = path.read_bytes()
+        return key if len(key) == 16 else None
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            os.write(fd, os.urandom(16))
+        finally:
+            os.close(fd)
+    except FileExistsError:
+        pass
+    except OSError:
+        return None
+    try:
+        key = path.read_bytes()
+        return key if len(key) == 16 else None
+    except OSError:
+        return None
+
+
+def _call_log_groups(log_dir):
+    groups = {}
+    try:
+        entries = list(os.scandir(str(log_dir)))
+    except OSError:
+        return groups
+    for entry in entries:
+        match = _CALL_LOG_FILE_RE.match(entry.name)
+        if not match:
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            stat = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        group = match.group(1)
+        if group not in groups:
+            groups[group] = [stat.st_mtime_ns, [entry.name]]
+        else:
+            groups[group][0] = max(groups[group][0], stat.st_mtime_ns)
+            groups[group][1].append(entry.name)
+    return groups
+
+
+def _call_log_make_room(log_dir, keep_group):
+    groups = _call_log_groups(log_dir)
+    if keep_group in groups:
+        return True
+    while len(groups) >= _CALL_LOG_MAX_GROUPS:
+        oldest = None
+        for name in groups:
+            if name == keep_group:
+                continue
+            if oldest is None or groups[name][0] < groups[oldest][0]:
+                oldest = name
+        if oldest is None:
+            return False
+        for name in groups[oldest][1]:
+            try:
+                os.unlink(str(log_dir / name))
+            except OSError:
+                return False
+        del groups[oldest]
+    return True
+
+
+def _call_log_write_line(log_dir, group_name, line):
+    if len(line) > _CALL_LOG_MAX_BYTES:
+        return False
+    primary = log_dir / group_name
+    backup = log_dir / (group_name[:-4] + ".1.csv")
+    if not _call_log_make_room(log_dir, group_name):
+        return False
+    try:
+        fd = os.open(str(primary),
+                     os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    except OSError:
+        return False
+    try:
+        size = os.fstat(fd).st_size
+        if size > 0:
+            os.lseek(fd, size - 1, os.SEEK_SET)
+            if os.read(fd, 1) != b"\n":
+                os.lseek(fd, 0, os.SEEK_SET)
+                data = bytearray()
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                idx = data.rfind(b"\n")
+                size = idx + 1 if idx >= 0 else 0
+                os.ftruncate(fd, size)
+        if size + len(line) > _CALL_LOG_MAX_BYTES:
+            os.close(fd)
+            fd = None
+            try:
+                os.replace(str(primary), str(backup))
+            except OSError:
+                return False
+            fd = os.open(str(primary),
+                         os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        os.lseek(fd, 0, os.SEEK_END)
+        view = memoryview(line)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                return False
+            view = view[written:]
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _call_log_append(command, req, status, ms):
+    """Append one compact record, swallowing every logging failure."""
+    try:
+        if not _CALL_LOG_ENABLED or not _CALL_LOG_ROOT_DIR:
+            return
+        if not isinstance(command, str) or not _CALL_LOG_COMMAND_RE.match(command):
+            return
+        log_root = Path(_CALL_LOG_ROOT_DIR)
+        if not log_root.is_absolute():
+            return
+        log_text = str(log_root)
+        if log_text.startswith("\\\\") or log_text.startswith("//"):
+            return
+        log_dir = log_root / _CALL_LOG_VERSION_DIR
+        try:
+            duration = int(ms)
+        except Exception:
+            duration = 0
+        duration = max(0, min(99999999, duration))
+        result = int(status) if status in (0, 1, 2) else 2
+        origin = _call_log_origin()
+        line = ("%d,%s,%s,%d,%d\n"
+                % (int(time.time()), origin, command, result, duration)).encode("ascii")
+        if len(line) > _CALL_LOG_MAX_BYTES:
+            return
+        _call_log_ensure_dir(log_dir)
+        with _call_log_lock(log_dir):
+            key = _call_log_key(log_dir)
+            if key is None:
+                return
+            try:
+                cwd = _call_log_norm_path(os.getcwd())
+            except Exception:
+                cwd = ""
+            root = _call_log_scope_root(command, req)
+            group_name = "%s-%s.csv" % (
+                _call_log_digest(cwd, key),
+                _call_log_digest(root if root else "<no-kb>", key),
+            )
+            _call_log_write_line(log_dir, group_name, line)
+    except Exception:
+        return
+
+
+def _invoke_logged(command, req, handler):
+    """Run a top-level command and record it; logging must never affect the result."""
+    if not _CALL_LOG_ENABLED:
+        return handler(req)
+    t0 = time.perf_counter_ns()
+    try:
+        resp = handler(req)
+    except BaseException:
+        try:
+            _call_log_append(command, req, 2,
+                             (time.perf_counter_ns() - t0) // 1000000)
+        except Exception:
+            pass
+        raise
+    try:
+        failed = isinstance(resp, dict) and resp.get("ok") is False
+        _call_log_append(command, req, 1 if failed else 0,
+                         (time.perf_counter_ns() - t0) // 1000000)
+    except Exception:
+        pass
+    return resp
+
+
+def _expand_req_paths(req):
+    """展开请求里用户显式传入的 ~ 路径；不处理其它字段。"""
+    if not isinstance(req, dict):
+        return req
+    out = dict(req)
+    for key in ("kb_root", "zotero_db"):
+        value = out.get(key)
+        if isinstance(value, str) and value.strip():
+            out[key] = os.path.expanduser(value)
+    return out
+
+
 def main():
     if len(sys.argv) < 2:
         sys.stdout.write(json.dumps({"ok": False, "error": "usage: kb_engine.py "
@@ -15247,8 +16725,9 @@ def main():
         except Exception as e:
             sys.stdout.write(json.dumps({"ok": False, "error": "bad argv JSON: %s" % e}))
             return 1
+        req = _expand_req_paths(req)
         try:
-            resp = cmd_models_download(req)
+            resp = _invoke_logged("models_download", req, cmd_models_download)
         except Exception as e:
             resp = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
         sys.stdout.write(json.dumps(resp, ensure_ascii=True))
@@ -15280,8 +16759,9 @@ def main():
     except Exception as e:
         sys.stdout.write(json.dumps({"ok": False, "error": f"bad request JSON: {e}"}))
         return 1
+    req = _expand_req_paths(req)
     try:
-        resp = handler(req)
+        resp = _invoke_logged(command, req, handler)
         resp.setdefault("ok", True)
         resp["engine"] = VERSION
         sys.stdout.write(json.dumps(resp, ensure_ascii=True))

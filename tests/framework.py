@@ -168,8 +168,10 @@ def run_node_suite(path, meta, timeout, sandbox):
     rec = new_record(meta)
     t0 = time.time()
     try:
+        env = dict(os.environ)
+        env.setdefault("KB_TEST_PYTHON", sys.executable)
         p = subprocess.run(["node", str(path)], capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=timeout, cwd=str(sandbox))
+                           errors="replace", timeout=timeout, cwd=str(sandbox), env=env)
     except FileNotFoundError:
         rec["status"] = "skip"
         rec["skipped"] = "没有 node"

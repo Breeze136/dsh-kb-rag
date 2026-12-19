@@ -22,5 +22,5 @@ description: 技能索引（随 kb-rag 一起安装）。任何任务开始前�
 | `kb-metadata-repair` | 修「期刊未记录 / 年份未记录 / 书被当成论文 / filters.journal 零命中」的元数据决策树：classify（离线）→ meta_fix（Crossref）→ m… |
 | `kb-onboarding-only-dsh` | 只有 DSH、没有现成 Python 环境的机器上把 kb-rag 跑起来：解释器解析顺序、专用 venv、python.txt、模型下载（1.15 GiB，镜像优先）、/kb s… |
 | `kb-paper` | 以本地 kb-rag 知识库为唯一文献证据源，把一篇稿子从立项推进到交付的分阶段流水线： 立项 → 文献底座 → 证据卡 → 论证结构 → 起草 → 润色 → 审计 → 交付。每条… |
-| `kb-release` | kb-rag 发版收口清单：版本号真源对齐、双份引擎逐字节、全量测试闸门、npm pack 后 143 文件核对（含 15 份 skills/）、公开仓库脱敏扫描、minimumR… |
+| `kb-release` | kb-rag 发版收口清单：版本号真源对齐、npm 包生成物自动同步、全量测试闸门、npm pack 后 133 文件核对（含 15 份 skills/）、公开仓库脱敏扫描、min… |
 | `kb-test-contribution` | 给 kb-rag 加断言/加套件的规矩：SUITE 元信息、ctx API、免模型夹具、五条守卫、跑法与报告落点；含 EOL/联网/改工作树三个实测坑 |

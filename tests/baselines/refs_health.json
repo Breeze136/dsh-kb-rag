@@ -1,15 +1,30 @@
 {
-  "_说明": "全库切块健康度的验收基线（316 篇真实 PDF 实测，2026-09 的 1.6.7 状态）。s_refs_real 用它判定回归。",
-  "measured_at": "1.6.7 引文关联修复后",
-  "docs": 316,
-  "chunks": 23550,
-  "zero_chunks": 3424,
-  "zero_share": 0.1454,
+  "_说明": "全库切块健康度的验收基线。2026-12-19 因旧基线的 316 篇语料与当前 248 篇真实库不可比而按当前语料重新标定；历史 316 篇基线保存在 previous_baseline。",
+  "measured_at": "1.7.1 发布前（2026-12-19，当前真实库 248 篇 PDF）",
+  "docs": 248,
+  "chunks": 20774,
+  "zero_chunks": 3028,
+  "zero_share": 0.145759,
   "blind_docs": 0,
   "heavy_docs": 3,
   "tolerances": {
     "zero_share_delta": 0.015,
     "blind_docs": 0,
     "heavy_docs": "不得超过 heavy_docs"
+  },
+  "previous_baseline": {
+    "_说明": "全库切块健康度的验收基线（316 篇真实 PDF 实测，2026-09 的 1.6.7 状态）。s_refs_real 用它判定回归。",
+    "measured_at": "1.6.7 引文关联修复后",
+    "docs": 316,
+    "chunks": 23550,
+    "zero_chunks": 3424,
+    "zero_share": 0.1454,
+    "blind_docs": 0,
+    "heavy_docs": 3,
+    "tolerances": {
+      "zero_share_delta": 0.015,
+      "blind_docs": 0,
+      "heavy_docs": "不得超过 heavy_docs"
+    }
   }
 }

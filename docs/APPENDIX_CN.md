@@ -44,7 +44,7 @@ MCP 面是同一套去掉 `kb_queue` / `kb_scope`、加上 `kb_mcp_status`（14 
 
 ## 安装细节
 
-**DSH 桌面端（推荐）。** 设置 → 插件 → 添加插件 → 输入 `dsh-kb-rag@1.7.0`（或项目地址）→ 安装 **1.7.0**；会话技能落进 `<DSH_HOME>/skills`
+**DSH 桌面端（推荐）。** 设置 → 插件 → 添加插件 → 输入 `dsh-kb-rag@1.7.1`（或项目地址）→ 安装 **1.7.1**；会话技能落进 `<DSH_HOME>/skills`
 （13 条规则技能、npm 包里的 `00-index`、以及 `kb-paper/` 目录）；重启 DSH；新建会话。完整步骤（依赖、没有系统 Python 的机器、模型镜像）见
 [docs/INSTALL.md](INSTALL.md)。
 
@@ -57,7 +57,7 @@ venv、装插件、下模型、自检，并报告跳过了什么。
 npx dsh-kb-rag install --agent codex        # 或 claude-code
 ```
 
-**已经在用 1.6.8？** 卸载旧条目、重启 DSH、装 1.7.0（加性升级）。库结构会自动从 v4 迁到 v6（纯加法），
+**已经在用 1.6.8？** 卸载旧条目、重启 DSH、装 1.7.1（加性升级）。库结构会自动从 v4 迁到 v6（纯加法），
 **不需要重灌**；老库的图用 `kb_figures({all: true})` 补，或下次入库同一批 PDF 时顺带抽。见
 [docs/UPGRADE-1.7.0.md](UPGRADE-1.7.0.md)。
 

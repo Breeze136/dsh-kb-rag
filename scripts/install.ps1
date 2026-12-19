@@ -480,7 +480,7 @@ if ($profileBlocked) {
   # `plugin --profile desktop ...` 会直接报 "managed exclusively by the Electron application"。
   # 0.3.x 桌面也不再随包提供 resources\runtime\cli\bin\dsh.cmd。插件必须走面板安装。
   Write-Warn2 "DSH 桌面插件需在应用内安装（desktop profile 不允许外部 CLI 修改）"
-  Write-Info "请打开 DSH：设置 → 插件 → 添加插件 → 输入 dsh-kb-rag@1.7.0（或项目地址 https://github.com/Breeze136/dsh-kb-rag）→ 安装 → 完全退出并重开 DSH。"
+Write-Info "请打开 DSH：设置 → 插件 → 添加插件 → 输入 dsh-kb-rag@1.7.1（或项目地址 https://github.com/Breeze136/dsh-kb-rag）→ 安装 → 完全退出并重开 DSH。"
   [void](Skip-KbragStep -Name "DSH 插件安装" -Tier "core" -Reason "desktop profile 由 DSH 桌面独占管理，需在 设置 → 插件 → 添加插件 中安装")
 } elseif (-not $dshCli) {
   Write-Warn2 "跳过插件安装（无 dsh CLI）"

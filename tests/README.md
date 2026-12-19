@@ -17,7 +17,7 @@ python tests/run.py --json out.json
 **想把功能验收交给框架时，跑这三条就够**：`--only functional`（入库/后台/维护闭环）、
 `--only mcp`（MCP 交付面）、`--all --only fetch`（下载）。三者都能反复跑，写操作全在沙箱临时库。
 
-**耗时（本机 316 篇真实 PDF 实测）**：快测 **~131 s / 28 suite / 1080 断言** ｜ `--all` 冷跑 ~130 s、热跑 ~60 s。
+**耗时（本机实测）**：快测 **~177 s / 33 suite / 1174 断言** ｜ `--all` 冷跑 ~130 s、热跑 ~60 s。
 （最初是单进程串行、两个 slow 套件各解析一遍全库 = 498 s；见下面的"为什么这么快"。）
 
 ## 为什么这么快
@@ -38,7 +38,7 @@ python tests/run.py --json out.json
 |---|---|---|
 | **测试不许改仓库** | 跑前跑后对全部 tracked 文件做哈希快照并比对 | 有变化 → 整轮失败并列出文件 |
 | **真实知识库只读** | 数据驱动用例只碰沙箱里的**副本**；跑完比对真实库指纹（mtime/大小/docs/chunks/vecs/cache 计数） | 指纹变化 → 整轮失败并打印前后值 |
-| **双份引擎同哈希** | `kb_engine.py` 与 `npm-package/kb_engine.py` 逐字节比较（`--fix-twin` 可自动同步副本） | 不一致 → 整轮失败 |
+| **npm 包生成物同步** | 测试前置运行 `sync-agents.mjs`，从真源生成 `npm-package/kb_engine.py`、`scripts/`、`agents/`、`mcp-server/`（均已 ignored）；再校验生成后逐字节一致 | 生成失败或不一致 → 整轮失败 |
 | **提示镜像不漂移** | 跑 `tools/sync-host-guidance.mjs --check` | 漂移 → 整轮失败 |
 | **超时** | 每个 suite 单独超时（快测 300 s、slow 1800 s），超时算失败而不是挂死 | 超时 → fail |
 | **缺依赖不误报** | 缺模型缓存 / 缺 PyMuPDF 等 → SKIP 并写明缺什么 | 不算失败，汇总里单列 |
@@ -77,6 +77,7 @@ python tests/run.py --json out.json
 | `first_install` | 无 | 仅 DSH 首装：models 失败信封、安装器静态契约（13 工具 / venv / python.txt / 3 s 探针 / roles）、npm 发行面（files / 生成物一致）（46 断言） |
 | `unattended` | 无 | 无人值守：批量预算 `budget_s`（ingest/zotero/fetch/figures）超预算记 deferred/skipped；单条异常保留原因；**模型路径不受预算影响**；guidance 三条规则；4 工具 schema 声明并透传 `budget_s`（两半）（68 断言） |
 | `web` | 无（stub HTTP） | 关键词网络检索：Crossref / OpenAlex / arXiv 解析、DOI/标题去重、部分源失败、全部失败、离线、`search_urls`、limit/year_min/OA、缓存（100 断言） |
+| `call_log` | 无 | 1.7.1 本地调用日志：默认关闭、`KB_CALL_LOG` / `KB_CALL_LOG_DIR` 配置、来源标记（CLI/DSH/MCP）、紧凑 CSV 大小与轮转、匿名分组、隐私白名单、并发与写入失败隔离 |
 | `refs_real`（slow） | 真实库 | 全库重新切块：整篇不可检索必须 0、weight=0 占比与"被吞 >50%"不超基线 |
 | `cites_real`（slow） | 真实库 | 引文关联命中率不低于基线 −0.5pp、条目总数 ≥ 基线 97%、解析不出条目的文档数不增加、相对基线实现有提升 |
 

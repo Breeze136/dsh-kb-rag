@@ -1,4 +1,4 @@
-# 技术参数与实现参考（kb-rag 1.7.0）
+# 技术参数与实现参考（kb-rag 1.7.1）
 
 > 这是 README 的技术附录：版本、协议、参数、默认值、数据结构、性能与限制。
 > 面向“要改它 / 要调它 / 要核对它”的读者；只想了解功能和用法，读 [README](../README.md) 或 [README_CN](../README_CN.md)。
@@ -10,7 +10,7 @@
 
 | 项 | 值 |
 |---|---|
-| npm 包 | `dsh-kb-rag@1.7.0` |
+| npm 包 | `dsh-kb-rag@1.7.1` |
 | 引擎 `VERSION` | `3.7.6` |
 | 库结构 `SCHEMA_VERSION` | `6`（v5 新增 `figures` 表，v6 为后续纯加法步骤；`PRAGMA user_version`） |
 | 解析器 `PARSER_REV` | `5`（影响分块的 rev 集合 `{4,5}`） |
@@ -57,6 +57,7 @@ MCP server process
 - MCP 的 `EngineClient` 维护常驻 `serve`，单次调用默认超时 `KB_ENGINE_TIMEOUT=1200 s`。
 - 宿主侧工具超时：入库/图/维护 `1 800 000 ms`（30 min）；检索类较短。
 - SQLite 默认 `DELETE` journal，`KB_SQLITE_WAL=1` 才启用 WAL（同步 `.kb` 目录时默认更安全）。
+- 可选本地调用日志（`KB_CALL_LOG=1`）在引擎顶层命令结束时追加一行紧凑 CSV；见 §9.7。
 
 ---
 
@@ -120,7 +121,7 @@ MCP server process
 - **BM25**：`k1=1.2`、`b=0.75`；CJK 用 bigram 切分；`df` 用子串匹配；`weight`（章节权重）乘进分数。
 - **向量**：bge-small-zh-v1.5，512 维，归一化后内积；FAISS `IndexFlatIP`（精确检索，非 HNSW）。
 - **融合**：RRF，`k=60`；两路排名倒数相加。
-- **预过滤**：`filters` 支持 `authors` / `title` / `journal` / `kind` / `year` / `section`；年份可写 `>=2020`；作者分词 AND；连字符/下划线/空格/大小写归一。
+- **预过滤**：`filters` 支持 `authors` / `title` / `journal` / `kind` / `year` / `section`，以及 `doc_id`（单篇）与 `path_prefix`（目录/文件绝对路径前缀，1.8.0）；年份可写 `>=2020`；作者分词 AND；连字符/下划线/空格/大小写归一。
 
 ### 5.2 精排与判定
 
@@ -301,6 +302,20 @@ meta(key, value)          -- schema_version / parser rev / embed dim / state
 | `KB_WEB_CACHE_TTL` | 300 | 进程内结果缓存 TTL（秒）；0=关闭 |
 | `KB_WEB_CACHE_MAX` | 64 | 缓存条数上限 |
 
+### 9.7 本地调用日志（1.7.1，默认关闭）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `KB_CALL_LOG` | 关闭 | 仅精确值 `1` 开启；在进程启动时读取（工作区 `.kb-rag/engine.env` 不能开启或重定向） |
+| `KB_CALL_LOG_DIR` | 平台用户级目录 | 日志根目录；只接受本地绝对路径，日志写入 `<目录>/v1/` |
+
+- **采集点**：引擎顶层命令分发（`serve` / 一次性 `main` / `models_download`），DSH、MCP、CLI 共用。来源由内部参数 `--kb-origin=dsh|mcp` 标记，缺省为 CLI（`c`）。
+- **记录格式**：无表头 ASCII CSV，一行一条：`完成时间(Unix 秒),来源(d/m/c),命令,状态(0 成功/1 业务失败/2 异常),耗时(毫秒)`。典型约 25 B，最长现有命令约 40 B。
+- **容量**：每文件 64 KiB，保留 1 个 `.1.csv`；最多 16 组（约 2 MiB 正文）。按工作区与库根的匿名摘要分组（`blake2s` 密钥摘要，原始路径不落盘）。
+- **隐私**：只写字段白名单；不记录查询文本、工具参数、文档/路径、ID、错误详情或堆栈。默认关闭；日志目录不可用、锁竞争或写入失败时静默跳过，不影响业务结果。
+- **默认目录**：Windows `%LOCALAPPDATA%\kb-rag\calls\v1\`；macOS `~/Library/Logs/kb-rag/calls/v1/`；Linux `${XDG_STATE_HOME:-~/.local/state}/kb-rag/calls/v1/`。
+- **计数口径**：记录的是顶层引擎命令，一次宿主工具调用可能触发多条引擎命令（例如 `kb_rag` 的检索探针）；纯宿主动作（例如 `kb_scope`）不产生日志。
+
 > 工作区还可用 `.kb-rag/engine.env`（KEY=VALUE，一行一个）给单个库设默认；显式环境变量优先。
 
 ---
@@ -380,7 +395,7 @@ meta(key, value)          -- schema_version / parser rev / embed dim / state
 | 首次模型下载 | 107.7 s / 1,232,404,677 B（镜像通道） |
 | 关键词网络检索 | 3 条跨源结果 / 5.5 s（真网 Crossref+arXiv） |
 | 隔离 venv | 7.9 s 建环境；446 s 装依赖（`--no-cache-dir`） |
-| 测试 | 28 suite / 1084 断言 / ~220 s（快速档） |
+| 测试 | 33 suite / 1174 断言 / ~177 s（快速档） |
 
 ---
 
@@ -389,13 +404,13 @@ meta(key, value)          -- schema_version / parser rev / embed dim / state
 | 组 | 套件 |
 |---|---|
 | 静态/契约 | `static`, `first_install`, `unattended`, `smoke` |
-| 引擎 | `engine_loop`, `functional`, `search`, `models`, `quote`, `cite_block`, `answer_safety`, `engine_audit` |
+| 引擎 | `engine_loop`, `functional`, `search`, `models`, `quote`, `cite_block`, `answer_safety`, `engine_audit`, `call_log` |
 | 检索算法 | `chunking`, `bm25`, `gpu` |
 | 交付面 | `mcp`, `render`, `plugin_harness`, `host_half`, `client_half`, `guidance`, `python_resolve`, `progress_job`, `setup_job` |
 | 网络检索 | `web` |
 | slow（`--all`） | `refs_real`, `cites_real`, `fetch` |
 
-保底：跑前跑后 worktree 快照（tracked + 未忽略未跟踪）、真实库指纹、双引擎同哈希、提示镜像 `--check`。
+保底：跑前跑后 worktree 快照（tracked + 未忽略未跟踪）、真实库指纹、npm 包生成物同步、提示镜像 `--check`。
 
 ---
 

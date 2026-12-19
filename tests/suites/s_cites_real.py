@@ -1,7 +1,7 @@
 """（slow）引文关联命中率 vs 基线：文内 [n] 编号能否在文末找到对应条目。
 
 数据来自 _realdata.get_dataset() —— 与 refs_real 共用同一次并行解析与缓存；
-"改前"对照取 tests/baselines/cites.json 里记录的基线提交（git 历史）在同一批 PDF 上跑。
+固定绝对指标来自 tests/baselines/cites.json；其中若记录 baseline_commit，则额外取 git 历史引擎做同语料对照。
 """
 from __future__ import annotations
 
@@ -39,8 +39,9 @@ def run(ctx):
     base = guards.baseline("cites")
     if base is None:
         ctx.skip("没有 tests/baselines/cites.json")
-    old_path = _baseline_engine(base.get("baseline_commit", ""), ctx.sandbox)
-    if old_path is None:
+    base_commit = base.get("baseline_commit")
+    old_path = _baseline_engine(base_commit, ctx.sandbox) if base_commit else None
+    if base_commit and old_path is None:
         ctx.info("取不到基线提交 %s 的引擎：只核对绝对指标" % base.get("baseline_commit"))
 
     ds = get_dataset(ctx, REPO / "kb_engine.py", old_path, need_old=old_path is not None,

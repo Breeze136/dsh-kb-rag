@@ -489,6 +489,7 @@ PDF 时这一行会一起保留。
 | `paragraph` | `detail=true` 或 `depth=deep` 或 `paragraph=true` | 命中块原文整段 | `KB_PARAGRAPH_MAX` 2000，超出按句/词边界截断并以 `…` 结尾 |
 | `neighbors` | 同上；quick 下命中句带 `[数值]` 时短回填 | 同文档 `seq±1` 的正文块 | 显式 `KB_NEIGHBOR_MAX` 600 / 回填 `KB_NUM_NEIGHBOR_MAX` 240 |
 | `locator` | 始终 | `标题 · 年份 · §章节 · p.页码 · seq=N`，缺项省略，标题截 60 字 | — |
+| `doc_id` / `seq` | 始终（1.8.0） | 文档主键与块序号；可直接传 `filters.doc_id` 限定单篇，或作 `kb_verify(refs)` 的定位锚点 | — |
 | `cite` | 始终 | `首作者 · 年份 · 期刊`（如 `Author A · 2024 · Carbon`）；缺项省略，无作者写「未署名」。正文引用块**照抄这一行**当出处，不再由模型自己拼 title/authors | — |
 | `doc_type` | 书/书章时 | `book` / `book_chapter`；论文为 `article` 或 `null` | 入库判据：Z-Library 文件名 / 版权页 ISBN / 页跨度 ≥120 且无刊名无 DOI |
 | `publisher` | 书/书章时 | 出版社（`Springer` / `Wiley-VCH` / `McGraw-Hill`…） | 品牌名白名单 + 版权行 `© YYYY <Xxx> Verlag/Press` |
@@ -633,9 +634,24 @@ PDF 时这一行会一起保留。
    ↳ 定位：Nucleation and coalescence of graphene domains grown by chem · 2024 · §Methods · seq=1
 ```
 
-参数：`claims`（字符串或数组，一次最多 `KB_VERIFY_MAX_CLAIMS` 10 条）、`top_k`（默认 3，1–5）、
-`filters`；候选扫描 `KB_VERIFY_SCAN_LIMIT` 300 块。逐条返回 `claim` / `verdict` / `best_quote` /
+参数：`claims`（字符串或数组，一次最多 `KB_VERIFY_MAX_CLAIMS` 10 条）、`top_k`（默认 3，1–5）；
+候选扫描 `KB_VERIFY_SCAN_LIMIT` 300 块。逐条返回 `claim` / `verdict` / `best_quote` /
 `context` / `flags` / `locator` / `matches[]`。
+
+### 9.7 答案级审计：`kb_verify({answer})`（1.8.0）
+
+写答案前用 `claims`；**写完后**把整份回答 markdown 交给 `answer` 模式。它按引用块 `[n]` 查
+`## 参考文献`，只在对应篇内定位原句，再按 `depth` 回读（`block` 邻块 / `section` 整节（默认）/
+`doc` 全文），返回 `checks` / `integrity` / `format` / `summary` / `report_md`。`answer` 与
+`claims` 互斥；可选 `refs: {n:{doc_id,seq}}` 做编号硬校验。
+
+每条的 findings 用机器码：`quote_edited` / `quote_unverified` / `quote_absent` /
+`misattributed` / `quote_grafted` / `quote_spliced` / `ref_unresolved` / `ref_mismatch` /
+`section_drift` / `cite_year_mismatch` / `cite_author_mismatch` / `inference_leak` /
+`polarity_flip` / `condition_dropped` / `claim_overreach` / `number_absent` /
+`unsourced_number` / `sup_without_ref` / `quote_without_ref` / `ref_not_used` /
+`no_ref_block` / `bracket_citation` / `no_source_note` / `no_stats_line`。
+只做机械回读；中文回答对英文原文时，主体词交集会退化（见 DESIGN-ANSWER-AUDIT 的已知边界）。
 
 ## 10. 证据里的真实插图（figures，1.7.0）
 
@@ -781,31 +797,7 @@ _ANS_TYPE = {
 - 改风格只改这张表；想看效果跑 `python tools/kb_type_preview.py [--open]`——样张与真实条目同构，
   不再需要开一份真实答案页去比对字号层级。
 - 卡片（DSH 侧）不进这套：它的字号由宿主 UI 决定，`styles` 里只管颜色与间距。
-- **聊天里的引用块**另走一条窄规则：宿主 markdown 不接受内联 HTML（bundle 里没有
-  `rehype-raw` / `allowDangerousHtml`），所以 `client.js` 在 `apply()` 里注入
-  `[class*="_markdown"] blockquote{…}` —— 字体 + 下面这张卡片（这个子串同时匹配 0.2 的
-  `_markdown_` 与 0.3 的 `<hash>_markdown`）。
-
-**引用块的卡片样式（用户 2026-12-07 从五版草样里选定 D 版）**：左侧强调色条 + 浅色底 + 编号徽章。
-`npm-package/lib/client.js` 的 `CHAT_TYPE.card` / `CHAT_TYPE.badge` 两条字符串就是全部实现：
-
-| 部位 | 取值 | 为什么这么写 |
-|---|---|---|
-| 左条 | `4px solid var(--dsw-alias-brand-primary, #4a8cf7)` | DSH 0.3+ 的主题变量；宿主没给变量就回退蓝 |
-| 底色 | `color-mix(in srgb, var(--dsw-alias-brand-primary, #4a8cf7) 6%, transparent)`，前置一条 `rgba(74,140,247,.055)` 兜底 | 半透明洗色，深浅主题都成立 |
-| 边框 / 圆角 | `1px color-mix(… 16%, transparent)`（前置 `rgba(74,140,247,.16)` 兜底） + `0 9px 9px 0` | 右侧圆角，左侧留直角——引文从左边"挂"在正文上 |
-| 徽章 | `blockquote>p:first-child>strong:first-child` | 首行 `**[n]**` 在 DOM 里就是这个位置，不用额外标记、也不用模型改写；选择器落空时退化成普通加粗 |
-| 盒子属性 | 一律 `!important` | 宿主的 `.markdown blockquote` 自带 padding / border-left，权重同级；靠"后注入"赢不稳，盒子属性必须硬压 |
-
-四种观感备选（当时用来选型的草样，留在 `_tmp/styles/variants.png` 那份对照图的说明里）：
-A 现状只有左灰线、B 灰底圆角、C 无竖线整块卡片、E 真代码围栏（链接/斜体/上标全丢，不可取）。
-**没有选 E 的技术原因**：代码围栏是纯文本，`[DOI](…)` 链接、`*刊名*` 斜体、`¹²` 上标全部失效，
-`**[7]**` 会原样漏出——"看起来像代码块"要的是底色，不是等宽字体。
-
-**开关**：会话标题栏 `kb` 胶囊旁边的「**字**」按钮，点一下立刻切换（不必重载插件），选择写
-`localStorage['kb-rag.chatFont']`（`on` / `off`），刷新后保持；默认开。关掉 = 回到宿主默认的纯竖线。
-代价不变：它作用于**所有 markdown 引用块**，不只 kb-rag 的答案——CSS 没法按内容挑段落
-（宿主会剥掉内联 HTML，没有可挂的 class）；正文/代码/表格不受影响。
+- **聊天里的引用块**：`plugin/client.js` 与 `npm-package/lib/client.js` 内置 `QUOTE_CARD_CSS`，在 `apply()` 时通过 `applyQuoteCardCss()` 始终注入 `<style data-kb-rag="quote-card">`：固定蓝 `#4a8cf7` 左条、浅蓝底、圆角与编号徽章，论文体 + 两端对齐；新用户开箱即有蓝色卡片，无需另装样式插件。旧的 `localStorage['kb-rag.chatFont']` 开关与标题栏「字」按钮已移除，样式不再有开关入口；本机另装的 `@local/quote-card` 注入同一套固定蓝取值，可并存。
 
 **参考文献块里不放原句**（2026-12-07 修正，引用格式 v4）：`_ref_entry_md()` 只拼一行引用条目
 （`作者. 题目. 刊名, 年份. DOI`），原句与 `§章节 · p.页码` 留在回答正文的引用块里

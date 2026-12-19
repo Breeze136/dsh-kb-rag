@@ -1,6 +1,6 @@
 {
   "name": "dsh-kb-rag",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "Literature knowledge base for DSH and MCP clients. Index PDFs or a Zotero library into one SQLite file; search and RAG tools return passages with section, page and DOI. Embedding and reranking run locally.",
   "type": "module",
   "main": "lib/index.js",
@@ -19,6 +19,7 @@
   "files": [
     "lib/index.js",
     "lib/guidance.js",
+    "lib/bundled-skills.js",
     "lib/client.js",
     "install.mjs",
     "install.cmd",

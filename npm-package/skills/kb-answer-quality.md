@@ -1,7 +1,7 @@
 ---
 name: kb-answer-quality
-description: kb-rag 答案的验收契约：引用块（[n] + ❝ + <cite> + §）、正文上标引注、参考文献块与来源说明逐字照抄、关键数字只引原文句、推断三层标注、quick/deep 粒度、数值结论的稳定性（防「补库后翻案」）；附「这份答案哪里不合格」对照表
-whenToUse: 每次交付基于 kb_rag / kb_search 的回答之前自检；用户说"看不出这句出自哪篇""这个数字哪来的""这是原文还是你的推断"；写综述、对比表、方法段时
+description: kb-rag 答案的验收契约：引用块（[n] + ❝ + <cite> + §）、正文上标引注、参考文献块与来源说明逐字照抄、关键数字只引原文句、推断三层标注、quick/deep 粒度、数值结论的稳定性（防「补库后翻案」）、交付后 kb_verify(answer) 回读审计；附「这份答案哪里不合格」对照表
+whenToUse: 每次交付基于 kb_rag / kb_search 的回答之前自检；交付前跑 kb_verify({answer:...}) 审计；用户说"看不出这句出自哪篇""这个数字哪来的""这是原文还是你的推断"；写综述、对比表、方法段时
 role: tool-use
 enabled: true
 dsh: true
@@ -150,6 +150,23 @@ quick 与 deep 怎么组合、什么条件下才允许写会话默认，全在 `
 - 先 `kb_rag({probe:true})`：命中 <5 篇，或关键量只有 1 条证据 → **先补库再答**（DSH 面 `kb_queue add` + 子代理排干；MCP 宿主没有 `kb_queue`，改用 `kb_fetch` 分批 + 先答后补两轮，见 `kb-download-worker` §0）。
 - 不补库就必须写明「该量为单篇推断，补库可能变」，把决定权交出去。
 - 补库后重跑同一 query 做 diff，不凭记忆改口；同一问题不要边答边补。
+
+## 八、交付后审计（`kb_verify` 的 `answer` 模式）
+
+交付前对**整份回答**再跑一次机器回读：`kb_verify({answer: <本次回答 markdown>, depth: "section"})`。
+它按引用块的 `[n]` 查 `## 参考文献` → 只在对应篇内定位逐字原句 → 按 depth 回读（`block` 邻块 /
+`section` 整节（默认）/ `doc` 全文）→ 输出 `checks` / `integrity` / `format` / `summary` /
+`report_md`。`refs: {n:{doc_id,seq}}` 可选（宿主有本轮 evidence 时传，会加做 `ref_mismatch` 硬校验）。
+
+- 重点看 `summary.verdict` 与 `report_md` 表格：
+  - fail：`quote_edited` / `quote_absent` / `misattributed` / `quote_grafted` / `quote_spliced` /
+    `polarity_flip` / `number_absent` / `ref_unresolved` / `ref_mismatch` 等——**回原文重抄或改成推断，改完再跑一次**；
+  - warn：`section_drift` / `inference_leak` / `condition_dropped` / `claim_overreach` /
+    `quote_unverified` 等——补章节、补条件、补对冲词或降级表述；
+  - `quote_edited` 是“原句被改写”，不是“原文没有”；别用全库搜索去凑一条替代句。
+- `answer` 与 `claims` 互斥；不要每次检索都自动跑，交付前（尤其引用块/数字多的答案）跑一次，
+  用户明确说“不用审”才跳过。答案声明“库内无资料”时可没有参考文献块。
+- 审计只做机械回读，不替模型判断语义；`report_md` 的“依据”是判据，不是终审。
 
 ## 边界
 

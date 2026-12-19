@@ -23,10 +23,10 @@ npx dsh-kb-rag-install
 坚持装进系统 Python（旧行为）：`npx dsh-kb-rag-install --no-venv`。
 只演练不安装：`npx dsh-kb-rag-install --dry-run`。
 
-装完重启 DSH、开新会话即可使用 **12 个** `kb_*` 工具
-（`kb_ingest` / `kb_status` / `kb_zotero` / `kb_search` / `kb_rag` / `kb_verify` / `kb_figures` /
-`kb_stats` / `kb_dedup` / `kb_clear` / `kb_fetch` / `kb_mcp_status`；DSH 侧另有 `kb_scope`）。
-工具会按本机能力隔离（缺 Zotero 就没有 `kb_zotero`），隔离不算安装失败，用 `kb_mcp_status` 查原因。
+装完重启 DSH、开新会话即可使用 **15 个** `kb_*` 工具
+（`kb_ingest` / `kb_status` / `kb_zotero` / `kb_search` / `kb_rag` / `kb_verify` / `kb_figures` / `kb_web` /
+`kb_library` / `kb_queue` / `kb_scope` / `kb_stats` / `kb_dedup` / `kb_clear` / `kb_fetch`）。MCP 宿主使用同一引擎的 14 个工具（不含 `kb_queue` / `kb_scope`，另有 `kb_mcp_status`）。
+工具会按本机能力隔离（缺 Zotero 就没有 `kb_zotero`），隔离不算安装失败；MCP 宿主可用 `kb_mcp_status` 查原因。
 
 验证安装：
 

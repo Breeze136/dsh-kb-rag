@@ -1213,7 +1213,7 @@ Out-Kbrag "  下一步：" "White"
 Write-Info ("1) 校验：  codex plugin list     # 应看到 kb-rag@" + $MarketplaceName + "  installed, enabled")
 Write-Info "2) 校验：  codex mcp list        # 应看到 kb-rag  enabled（Env 有 KB_MCP_FORMAT / KB_RAG_ROOT）"
 Write-Info "3) 试跑：  codex exec `"用 kb_search 查你库里的主题，并按引用格式给出处`""
-Write-Info "4) 空库先入库：让 Codex 调 kb_ingest(paths=[`"D:\papers`"])，或用 Zotero：kb_zotero()"
+Write-Info "4) 空库先入库：让 Codex 调 kb_ingest(paths=[`"D:\your-papers`"])，或用 Zotero：kb_zotero()"
 Write-Info "   首次检索会下载模型（bge-small-zh / bge-reranker）；慢就设 HF_ENDPOINT=https://hf-mirror.com 再跑一次"
 Write-Info "   回滚：install-codex.cmd -Uninstall（知识库 $KbRoot 不动）"
 Out-Kbrag ""

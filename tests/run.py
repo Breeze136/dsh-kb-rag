@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -28,6 +30,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import framework as fw                                             # noqa: E402
 import guards                                                      # noqa: E402
+
+# 1.7.1 逐命令调用日志：测试默认关闭，避免把测试调用写进真实用户目录；
+# 需要验证日志的 suite 通过 Engine(env_extra=...) 显式开启并指向 ctx.tmpdir()。
+os.environ["KB_CALL_LOG"] = "0"
+os.environ.pop("KB_CALL_LOG_DIR", None)
 
 # Windows 控制台默认 GBK：中文/特殊符号会直接抛 UnicodeEncodeError（并连带报告写不出来）。
 for _stream in (sys.stdout, sys.stderr):
@@ -38,6 +45,29 @@ for _stream in (sys.stdout, sys.stderr):
 
 TIMEOUT_FAST = 300
 TIMEOUT_SLOW = 1800
+
+
+def sync_generated_package():
+    """把 npm 包的生成物同步到当前工作树（它们已不再 tracked）。
+
+    不放在 guards 里：guards 是只读断言，这一步是测试前置的构建动作。
+    生成物在 .gitignore 中，测试后的 repo_snapshot 不会把它们当成仓库改动。
+    """
+    script = fw.REPO / "npm-package" / "scripts" / "sync-agents.mjs"
+    if not script.is_file():
+        return False, "缺少 %s" % script
+    try:
+        p = subprocess.run(
+            ["node", str(script)], cwd=str(fw.REPO), capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=120,
+        )
+    except FileNotFoundError:
+        return False, "找不到 node（测试需要 Node 来生成并校验插件包）"
+    except subprocess.TimeoutExpired:
+        return False, "同步超时（120s）"
+    if p.returncode != 0:
+        return False, ((p.stderr or "") + (p.stdout or "")).strip()[:300]
+    return True, ""
 
 
 def main():
@@ -79,6 +109,12 @@ def main():
 
     # —— 前置：保底检查（失败即整轮失败，因为后续结论都不可信）——
     print("\n[前置] 保底检查")
+    sync_ok, sync_detail = sync_generated_package()
+    print(("  PASS  " if sync_ok else "  FAIL  ")
+          + "npm 包生成物同步（kb_engine.py / scripts / agents / mcp-server）"
+          + (" | " + sync_detail if sync_detail else ""))
+    if not sync_ok:
+        fatal.append("npm 包生成物同步失败")
     ok, detail = guards.twin_engines_equal()
     if not ok and args.fix_twin:
         shutil.copy2(fw.REPO / "kb_engine.py", fw.REPO / "npm-package" / "kb_engine.py")

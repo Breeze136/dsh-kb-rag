@@ -7,6 +7,12 @@ import os from "node:os";
 import { join as joinPath, extname, resolve as resolvePath } from "node:path";
 import { readFileSync, readdirSync, existsSync, unlinkSync } from "node:fs";
 import { guidedDescription, resultNotes, makeThrottle, policyInventory } from "./guidance.js";
+import {
+  createBundledSkillProvider,
+  SKILLS_FIRST_PROMPT,
+  SKILLS_SECTION_NAME,
+  SKILLS_SECTION_ORDER,
+} from "./bundled-skills.js";
 
 const name = "kb-rag";
 // subprocess 必须声明在 inject 里：cordis 只等待 inject 中的服务，而 loader 并发激活各 entry
@@ -17,6 +23,11 @@ const inject = ["tools", "timer", "subprocess"];
 
 const ENGINE_DIR = fileURLToPath(new URL("..", import.meta.url)); // package root
 const ENGINE_PATH = fileURLToPath(new URL("../kb_engine.py", import.meta.url));
+const ENGINE_ORIGIN_ARG = "--kb-origin=dsh";   // 1.7.1 本地调用日志：来源=dsh
+const PLUGIN_VERSION = (() => {
+  try { return JSON.parse(readFileSync(joinPath(ENGINE_DIR, "package.json"), "utf-8")).version || "unknown"; }
+  catch (e) { return "unknown"; }
+})();
 
 const SCOPE_NOTE = {
   kb: "范围：封闭知识库。仅基于库内文献作答；如需开放网络检索，用 kb_scope 切换范围。",
@@ -70,6 +81,49 @@ function apply(ctx) {
   if (subprocess === undefined) {
     console.error("[kb-rag] subprocess service unavailable despite inject; tools not registered");
     return;
+  }
+
+  // ── 随包技能（新用户第一轮即可见）──────────────────────────────────────────
+  // DSH「添加插件」只装 npm 包，不跑 install.ps1，也不把 skills/ 复制进 <DSH_HOME>/skills。
+  // 这里在插件装载时把包内技能注册成 DSH provider，并在系统提示里放一条首轮强规则：
+  // 涉及 kb-rag 时先调用 skill(00-index)，不再等用户主动点名 skill。
+  // 两个服务作为可选等待：宿主没有它们时插件照常注册工具（老版本仍可用）。
+  function registerSkillSurface(sctx) {
+    const skillsSvc = sctx.get("skills");
+    if (skillsSvc !== undefined && typeof skillsSvc.registerProvider === "function") {
+      try {
+        const provider = createBundledSkillProvider();
+        skillsSvc.registerProvider(function () { return provider; });
+      } catch (e) {
+        console.error("[kb-rag] bundled skill provider unavailable:", String(e));
+      }
+    }
+    const promptSvc = sctx.get("systemPrompt");
+    if (promptSvc !== undefined && typeof promptSvc.section === "function") {
+      try {
+        promptSvc.section({
+          name: SKILLS_SECTION_NAME,
+          order: SKILLS_SECTION_ORDER,
+          // DSH 约定：提示里点名的工具被 preset/restriction 隐藏时，引导也要一起消失。
+          text: (context) => {
+            try {
+              if (ctx.tools.get("skill", context && context.scope) === undefined) return "";
+            } catch (e) {
+              // 查不到工具表不当作“工具被移除”，宁可保留引导。
+            }
+            return SKILLS_FIRST_PROMPT;
+          },
+        });
+      } catch (e) {
+        console.error("[kb-rag] skills prompt section unavailable:", String(e));
+      }
+    }
+  }
+  if (typeof ctx.inject === "function") {
+    ctx.inject(["skills", "systemPrompt"], registerSkillSurface);
+  } else if (ctx.get("skills") !== undefined && ctx.get("systemPrompt") !== undefined) {
+    // 仅兼容没有 ctx.inject 的极简宿主 / 测试桩。
+    registerSkillSurface(ctx);
   }
 
   // ---- 提示层：规则全部声明在 guidance.js，这里只做注入与节流记账 ----
@@ -757,7 +811,7 @@ function apply(ctx) {
     const handle = subprocess.spawn({
       // 曾试过 "serve", "--warm"（启动即预热模型）：实测更慢（13.2 s → 45.9 s），
       // 见 docs/BACKLOG.md「首问延迟」。别再原样加回来。
-      argv: [python, ENGINE_PATH, "serve"],
+      argv: [python, ENGINE_PATH, "serve", ENGINE_ORIGIN_ARG],
       cwd: root,
       stdio: {
         stdin: "pipe",
@@ -845,7 +899,8 @@ function apply(ctx) {
   async function runOnce(command, payload, exec, root) {
     const python = await resolvePython(exec);
     const handle = subprocess.spawn({
-      argv: [python, ENGINE_PATH, command, JSON.stringify(payload === undefined ? {} : payload)],
+      argv: [python, ENGINE_PATH, command, JSON.stringify(payload === undefined ? {} : payload),
+             ENGINE_ORIGIN_ARG],
       cwd: root,
       stdio: {
         stdout: { maxBytes: 8 * 1024 * 1024, spill: { maxBytes: 16 * 1024 * 1024 } },
@@ -1218,7 +1273,7 @@ function apply(ctx) {
       try { python = await resolvePython(); } catch (e) { /* 落到裸名，与守护进程同处理 */ }
       try {
         child = subprocess.spawn({
-          argv: [python, ENGINE_PATH, "models_download", JSON.stringify(payload)],
+          argv: [python, ENGINE_PATH, "models_download", JSON.stringify(payload), ENGINE_ORIGIN_ARG],
           cwd: cwd,
           stdio: {
             stdin: "ignore",
@@ -2094,7 +2149,7 @@ function apply(ctx) {
       return [{ type: "text", text: lines.join("\n") }];
     }
     if (status === "running") {
-      lines.push(head("**后台任务进行中**"));
+      lines.push(head(value.stale === true ? "**后台任务疑似僵死（仍在 running）**" : "**后台任务进行中**"));
       const p = value.progress && typeof value.progress === "object" ? value.progress : {};
       lines.push("已处理 " + (p.processed || 0) + " 篇 · 错误 " + (p.errors || 0) + " · 分块 " + (p.chunks || 0));
       if (typeof value.note === "string" && value.note.length > 0) lines.push(String(value.note));
@@ -2325,7 +2380,33 @@ function apply(ctx) {
   // `标题 · 1993 · §Methods · seq=1`，按标题去重成 sources 复用来源卡片；
   // kind="verify" 让客户端换一句标题，避免把"核对原文"说成"访问文献"。
   const verifyMeta = (_args, value) => {
-    if (value === null || typeof value !== "object" || !Array.isArray(value.claims)) return null;
+    if (value === null || typeof value !== "object") return null;
+    if (value.mode === "answer" && Array.isArray(value.checks)) {
+      const seen = {};
+      const sources = [];
+      value.checks.forEach(function (c) {
+        const r = c && c.resolved;
+        if (!r || typeof r !== "object") return;
+        const key = String(r.doc_id);
+        if (seen[key] === true) return;
+        seen[key] = true;
+        sources.push({
+          idx: sources.length + 1, title: r.title || ("doc " + key),
+          doi: r.doi || null, authors: r.authors || null, year: r.year || null,
+          section: (c.locate && c.locate.section) || null,
+          journal: r.journal || null, page: null, score: null,
+        });
+      });
+      if (sources.length === 0) return null;
+      return {
+        kind: "verify", verdict: null, no_hit: false, max_score: null, floor: null,
+        mode_used: null, cached: false, depth: value.depth || null, closest: [], query: null,
+        library_docs: null, n_docs: sources.length,
+        claims: (value.summary && value.summary.quotes) || 0,
+        ms: typeof value.ms === "number" ? value.ms : null, sources: sources,
+      };
+    }
+    if (!Array.isArray(value.claims)) return null;
     const seen = {};
     const sources = [];
     value.claims.forEach(function (c) {
@@ -2523,6 +2604,11 @@ function apply(ctx) {
     });
     const loc = typeof r.locator === "string" ? r.locator.trim() : "";
     if (loc.length > 0) out.push("↳ 定位：" + clipOne(loc, 240));
+    // 范围过滤的入口：doc_id 可传给 filters.doc_id 只看这一篇；seq 用于 kb_verify 的 refs 定位。
+    const idBits = [];
+    if (typeof r.doc_id === "number") idBits.push("doc_id=" + r.doc_id);
+    if (typeof r.seq === "number") idBits.push("seq=" + r.seq);
+    if (idBits.length > 0) out.push("↳ 索引：" + idBits.join(" · "));
     return out;
   };
   // ── 真实插图（1.8.0）：结果带 figures 时，把**可直接粘贴的 markdown 图片**印出来 ────
@@ -2997,6 +3083,15 @@ function apply(ctx) {
   const renderVerify = (_args, value) => {
     if (value !== null && typeof value === "object" && value.kb_rag_disabled === true) return closedBlock(value);
     if (value === null || typeof value !== "object") return [{ type: "text", text: kbWrap(String(value)) }];
+    if (value.mode === "answer") {
+      if (value.ok === false) {
+        return [{ type: "text", text: kbWrap("**答案审计失败**：" + String(value.error || "未知原因")) }];
+      }
+      const report = typeof value.report_md === "string" && value.report_md.trim()
+        ? value.report_md
+        : ("**答案审计**\n" + JSON.stringify(value.summary || {}));
+      return [{ type: "text", text: kbWrap(report) }];
+    }
     const claims = Array.isArray(value.claims) ? value.claims : [];
     const lines = ["**数字核对 · kb_verify**（" + claims.length + " 条 claim"
       + (typeof value.ms === "number" ? " · " + value.ms + "ms" : "") + "）"];
@@ -3127,6 +3222,8 @@ function apply(ctx) {
       journal: { type: "string", description: "期刊子串匹配。入库时自动抽取（PDF `/Subject` 的「刊名, doi:…」前缀、XMP 的 prism:publicationName、首页/文档头的「刊名 卷, 页 (年). DOI」引证行）；老库或抽不到的用引擎 `meta_fix` 按 DOI 回填。仍为 NULL 的条目用它过滤会漏掉——那一类改用 authors/year/title。" },
       kind: { type: "string", description: "文件类型：pdf/txt/md/docx。" },
       section: { type: "string", description: "章节子串匹配（如 Methods、Results、方法）。" },
+      doc_id: { type: "integer", description: "单篇文献 id（docs.id；检索结果与 kb_stats.recent 里都有）。" },
+      path_prefix: { type: "string", description: "目录或文件路径前缀（按库内文档的绝对路径匹配）；用来只看某个文件夹或某一篇。" },
       year: { oneOf: [{ type: "integer", description: "精确年份（如 2024）。" }, { type: "string", description: "年份比较式（如 \">=2020\"）。" }], description: "年份过滤。" },
     },
   };
@@ -3217,7 +3314,7 @@ function apply(ctx) {
 
   reg(tool({
     name: "kb_search",
-    description: "在知识库中做混合检索（关键词 BM25 + 向量余弦，RRF 融合，×章节权重），返回最相关片段及精确来源（文件/标题/作者/年份/期刊/DOI/章节）。想在已入库文档中查找事实、数据或术语时优先于直接读文件（更省 token）。depth 双模式：quick（默认）=快速检索，混合召回直出、跳过精排与引文扩展，亚秒级响应，适合事实性查询；工具返回后立即作答，不展开背景与延伸分析；deep=深度检索，bge-reranker 精排 + 引文链 + 关联文献（适合领域调研与综述性问题）。query 的语言要和库内正文一致：英文库先把中文问句转写成英文术语串（BM25 对中文空转，只靠向量侧跨语言匹配会明显变差）；中文库直接用中文术语；写法为 3–12 个词，结构「材料/体系 + 方法/工艺 + 性质/表征」（如 \"graphene CVD copper single crystal nucleation suppression\"），不要用整句问句，年份/期刊/作者请放 filters，需要中文文献时用用户原话另发一条中文查询；引擎按原样检索，不会替你翻译；mode 可选 keyword/vector/hybrid（默认 hybrid）；filters 支持 authors/year/section/title/journal/kind 元数据预过滤（year 可用 \">=2020\" 形式）；journal 由入库时自动抽取（PDF 元数据 / XMP / 引证行），老库可用引擎 `meta_fix` 按 DOI 回填，抓不到的为 NULL。查询范围由会话开始时的范围询问或 kb_scope 工具控制；返回的 scope/scope_note 指明当前范围。strict 可选（true=严格模式：答案仅基于本次结果，禁止库外知识/常识外延；默认继承 kb_scope 设置）。回答用户时必须标注来源：正文引用统一写 `[文献标题, 年份](https://doi.org/DOI)`（用来源字段里的 doi，保证能点开；标题超过 40 字截断加「…」，年份缺失写「年份未记录」）；无 DOI 时写纯文本 `（标题, 年份, 文件名）`。**不要**只写 `[n]` 或把 `[n]` 当链接文字。无命中时先检查是否已入库（kb_stats）。相同查询命中**进程内**缓存（默认 memory，不落盘）；要跨进程复用再传 cache=disk——多会话并发时落盘会因写锁拖慢（实测 8 并发 9.7→2.45 QPS、p95 7.6 s），必要时用 cache=off。插图：命中篇目可能带 figures（真实插图，含现成的 `![图注](<路径>)`）—— 与结论直接相关的图可把那条 md 原样写进回复（客户端直接渲染原图）；要某篇的全部图或给老库补图用 kb_figures。",
+    description: "在知识库中做混合检索（关键词 BM25 + 向量余弦，RRF 融合，×章节权重），返回最相关片段及精确来源（文件/标题/作者/年份/期刊/DOI/章节）。想在已入库文档中查找事实、数据或术语时优先于直接读文件（更省 token）。depth 双模式：quick（默认）=快速检索，混合召回直出、跳过精排与引文扩展，亚秒级响应，适合事实性查询；工具返回后立即作答，不展开背景与延伸分析；deep=深度检索，bge-reranker 精排 + 引文链 + 关联文献（适合领域调研与综述性问题）。query 的语言要和库内正文一致：英文库先把中文问句转写成英文术语串（BM25 对中文空转，只靠向量侧跨语言匹配会明显变差）；中文库直接用中文术语；写法为 3–12 个词，结构「材料/体系 + 方法/工艺 + 性质/表征」（如 \"graphene CVD copper single crystal nucleation suppression\"），不要用整句问句，年份/期刊/作者请放 filters，需要中文文献时用用户原话另发一条中文查询；引擎按原样检索，不会替你翻译；mode 可选 keyword/vector/hybrid（默认 hybrid）；filters 支持 authors/title/journal/kind/section/year 元数据预过滤（year 可用 \">=2020\" 形式），以及 doc_id / path_prefix 范围过滤（只看某一篇或某个文件夹）；journal 由入库时自动抽取（PDF 元数据 / XMP / 引证行），老库可用引擎 `meta_fix` 按 DOI 回填，抓不到的为 NULL。查询范围由会话开始时的范围询问或 kb_scope 工具控制；返回的 scope/scope_note 指明当前范围。strict 可选（true=严格模式：答案仅基于本次结果，禁止库外知识/常识外延；默认继承 kb_scope 设置）。回答用户时必须标注来源：正文引用统一写 `[文献标题, 年份](https://doi.org/DOI)`（用来源字段里的 doi，保证能点开；标题超过 40 字截断加「…」，年份缺失写「年份未记录」）；无 DOI 时写纯文本 `（标题, 年份, 文件名）`。**不要**只写 `[n]` 或把 `[n]` 当链接文字。无命中时先检查是否已入库（kb_stats）。相同查询命中**进程内**缓存（默认 memory，不落盘）；要跨进程复用再传 cache=disk——多会话并发时落盘会因写锁拖慢（实测 8 并发 9.7→2.45 QPS、p95 7.6 s），必要时用 cache=off。插图：命中篇目可能带 figures（真实插图，含现成的 `![图注](<路径>)`）—— 与结论直接相关的图可把那条 md 原样写进回复（客户端直接渲染原图）；要某篇的全部图或给老库补图用 kb_figures。",
     parameters: {
       query: { type: "string", required: true, description: "检索词：3–12 个术语，语言与库内正文一致（英文库用英文术语串，中文库用中文术语），结构「材料/体系 + 方法/工艺 + 性质/表征」（如 \"graphene CVD copper single crystal nucleation suppression\"）；限定条件放 filters；引擎按原样检索、不翻译。需要中文文献时用中文原话另发一条查询。" },
       depth: { type: "string", enum: ["quick", "deep"], description: "quick=快速检索（默认：无精排/引文链/关联文献，响应最快，适合查个信息）；deep=深度检索（精排+引文链+关联文献，适合领域调研与综述性问题）。不传按 quick；深度没有会话默认，要深就这一次传 deep。" },
@@ -3291,7 +3388,7 @@ function apply(ctx) {
 
   reg(tool({
     name: "kb_rag",
-    description: "在知识库中检索证据片段供当前模型直接作答：基于 evidence 回答问题，每个事实后写 `[文献标题, 年份](https://doi.org/DOI)`（标题/年份/DOI 都取对应 evidence 条目；标题超过 40 字截断加「…」，年份缺失写「年份未记录」）。DOI 为 null 时写纯文本 `（标题, 年份, 文件名）`（文件名过长截到约 60 字符）。**不要**把引用写成 `[n]`、`[n](DOI)` 或只写数字——`[n]` 只用于来源列表编号和 `answer.fields.refs`，正文里出现即为格式错误。depth 双模式：quick（**默认**，第一跳）=快速检索，仅基于少量证据直接作答，不展开论述；deep（第二跳）=深度检索，重排序 + 引文关联 + 相关文献全链路，回答可综合多篇展开论述（适合领域调研）。strict 可选（true=严格模式：仅基于 evidence 作答，禁止补充库外知识/常识外延或未出现在 evidence 中的文献数据，证据不足直接说明无法回答；默认继承 kb_scope 设置，当前默认 false）。资料不足时明确回答\"根据现有资料无法回答\"；多源冲突时分别列出并说明来源。答案末尾的补充建议按来源分三列（哪列为空就整列省略）：①「库内可查（循引文找到）」——citations 里标 [库内] 的文献，必须写出关系链「《被引文献》(作者, 年份) 被 [证据编号] 的引文 Ref n 引用，已在库内可直接提问」；②「建议补库（循引文发现）」——citations 未命中库内的条目，注明被 Ref n 引用、尚不在库内，可用 Ref 编号定位下载；③「相关文献」——related 列表（同作者/同期刊/主题相似的库内文献，元数据相似）。每条推荐的理由必须写明属于哪种，引文关联的必须带关系链，不得混列；若库内缺少关键资料，明确指出应补充哪些文献/主题（用户重视此提示）。回答**最后一行**照抄工具结果里的 `source_note`，再**另起一行**照抄结果里给的那行 `stats_line`（形如「深度检索 · 混合检索 · 检索 412 ms · 精排 280 ms · 库内 318 篇 · 本次访问 12 篇」；没给就不写）（形如「以上内容全部由 kb-rag 查询本地文献库中 318 篇文献整理：其中主题相关 12 篇，高度相关 3 篇。」；工具没给时写「以上内容全部由 kb-rag 查询反馈信息整理。」；有超出库内证据的推断就在句末加「，推断部分为模型补充」）。这是知识库 RAG 问答的唯一入口；查询范围由会话开始时的范围询问或 kb_scope 工具控制。插图：evidence 可能带 figures（含现成 `![图注](<路径>)`），与结论直接相关的 1–2 张把 md 原样写进回复即可在对话里显示原图；不要堆图。",
+    description: "在知识库中检索证据片段供当前模型直接作答：基于 evidence 回答问题，每个事实后写 `[文献标题, 年份](https://doi.org/DOI)`（标题/年份/DOI 都取对应 evidence 条目；标题超过 40 字截断加「…」，年份缺失写「年份未记录」）。DOI 为 null 时写纯文本 `（标题, 年份, 文件名）`（文件名过长截到约 60 字符）。**不要**把引用写成 `[n]`、`[n](DOI)` 或只写数字——`[n]` 只用于来源列表编号和 `answer.fields.refs`，正文里出现即为格式错误。depth 双模式：quick（**默认**，第一跳）=快速检索，仅基于少量证据直接作答，不展开论述；deep（第二跳）=深度检索，重排序 + 引文关联 + 相关文献全链路，回答可综合多篇展开论述（适合领域调研）。strict 可选（true=严格模式：仅基于 evidence 作答，禁止补充库外知识/常识外延或未出现在 evidence 中的文献数据，证据不足直接说明无法回答；默认继承 kb_scope 设置，当前默认 false）。filters 支持 authors/title/journal/kind/section/year 与 doc_id/path_prefix 范围过滤（只看某一篇或某个文件夹）。资料不足时明确回答\"根据现有资料无法回答\"；多源冲突时分别列出并说明来源。答案末尾的补充建议按来源分三列（哪列为空就整列省略）：①「库内可查（循引文找到）」——citations 里标 [库内] 的文献，必须写出关系链「《被引文献》(作者, 年份) 被 [证据编号] 的引文 Ref n 引用，已在库内可直接提问」；②「建议补库（循引文发现）」——citations 未命中库内的条目，注明被 Ref n 引用、尚不在库内，可用 Ref 编号定位下载；③「相关文献」——related 列表（同作者/同期刊/主题相似的库内文献，元数据相似）。每条推荐的理由必须写明属于哪种，引文关联的必须带关系链，不得混列；若库内缺少关键资料，明确指出应补充哪些文献/主题（用户重视此提示）。回答**最后一行**照抄工具结果里的 `source_note`，再**另起一行**照抄结果里给的那行 `stats_line`（形如「深度检索 · 混合检索 · 检索 412 ms · 精排 280 ms · 库内 318 篇 · 本次访问 12 篇」；没给就不写）（形如「以上内容全部由 kb-rag 查询本地文献库中 318 篇文献整理：其中主题相关 12 篇，高度相关 3 篇。」；工具没给时写「以上内容全部由 kb-rag 查询反馈信息整理。」；有超出库内证据的推断就在句末加「，推断部分为模型补充」）。这是知识库 RAG 问答的唯一入口；查询范围由会话开始时的范围询问或 kb_scope 工具控制。插图：evidence 可能带 figures（含现成 `![图注](<路径>)`），与结论直接相关的 1–2 张把 md 原样写进回复即可在对话里显示原图；不要堆图。",
     parameters: {
       query: { type: "string", required: true, description: "要回答的问题：请先转写成 3–12 个检索词，语言与库内正文一致（英文库用英文术语，中文库用中文术语；不要整句中文问句）。引擎按原样检索、不替你翻译。" },
       depth: { type: "string", enum: ["quick", "deep"], description: "quick=快速检索（**默认**，第一跳：少量证据直接给答案，不展开）；deep=深度检索（第二跳：精排+引文链+关联文献，回答展开背景，适合跨文献综合）。不传按 quick；深度没有会话默认，要深就这一次传 deep。" },
@@ -3365,20 +3462,28 @@ function apply(ctx) {
   // 1.7.0 新增：数字核对。放在 kb_rag 之后 —— agent 的典型路径是"先检索 → 写答案前逐条核对"。
   reg(tool({
     name: "kb_verify",
-    description: "**写关键数字（温度/配比/时间/尺寸）之前先调用它**：把准备写进答案的每条 claim 逐条丢进库内核对，确认这句话在原文里到底是**实测/陈述**还是**作者推断**。每条 claim 在库内检索原句并判定 verdict：matched=原句支持（可当原文陈述引用，挂 DOI）；author_claim=命中句（或其相邻句）只是作者推断/预期，**不得当实测**；mismatch=同单位数值与 claim 不符（并列说明，不要取平均）；not_found=库内无此数（写「库内无数据」，不要给数字）。flags 有三个可能值：[数值]（原句含数字+单位）、[推断性措辞]（原句自身含 presumed / expected / suggests / 推测 / 推断）、[邻近句推断]（原句自己没有推断语，但同一窗口的相邻句有 —— 1050 °C 那句就是这种形态：「an annealing temperature of 1050 °C」后面紧跟「is expected to be optimal」）；后两者**都不能当实测**。返回每条 claim 的：best_quote（逐字原句）、context（前后句）、locator（一行定位串，如「Author A · 2024 · §Methods · p.4 · seq=87」）与候选 matches。典型用法：claim 里带上你**打算写的那句话**（如「1050 °C 开始成核」「铜箔熔点 1085 °C」），而不是只给一个数——原文措辞是判定的关键；一次提问最多 2 次调用，换 claim 不换措辞。",
+    description: "**两种模式，二选一**：① 写关键数字前传 `claims` 逐条核对；② 交付后传 `answer` 审计整份 markdown（`depth` 默认 section，可选 block/doc；返回 `checks` / `integrity` / `format` / `summary` / `report_md`；verdict=fail 的条目回原文重抄或降级为推断，改完再跑一次）。**写关键数字（温度/配比/时间/尺寸）之前先调用它**：把准备写进答案的每条 claim 逐条丢进库内核对，确认这句话在原文里到底是**实测/陈述**还是**作者推断**。每条 claim 在库内检索原句并判定 verdict：matched=原句支持（可当原文陈述引用，挂 DOI）；author_claim=命中句（或其相邻句）只是作者推断/预期，**不得当实测**；mismatch=同单位数值与 claim 不符（并列说明，不要取平均）；not_found=库内无此数（写「库内无数据」，不要给数字）。flags 有三个可能值：[数值]（原句含数字+单位）、[推断性措辞]（原句自身含 presumed / expected / suggests / 推测 / 推断）、[邻近句推断]（原句自己没有推断语，但同一窗口的相邻句有 —— 1050 °C 那句就是这种形态：「an annealing temperature of 1050 °C」后面紧跟「is expected to be optimal」）；后两者**都不能当实测**。返回每条 claim 的：best_quote（逐字原句）、context（前后句）、locator（一行定位串，如「Author A · 2024 · §Methods · p.4 · seq=87」）与候选 matches。典型用法：claim 里带上你**打算写的那句话**（如「1050 °C 开始成核」「铜箔熔点 1085 °C」），而不是只给一个数——原文措辞是判定的关键；一次提问最多 2 次调用，换 claim 不换措辞。",
     parameters: {
-      claims: { type: "array", required: true, items: { type: "string" }, description: "要核对的 claim 列表（每条一句话，含你打算写进答案的数值与措辞，如「该文 1050 °C 是退火温度」）。也接受单个字符串。" },
+      claims: { type: "array", items: { type: "string" }, description: "模式①：要核对的 claim 列表（每条一句话，含你打算写进答案的数值与措辞，如「该文 1050 °C 是退火温度」）。也接受单个字符串。与 answer 互斥。" },
+      answer: { type: "string", description: "模式②：刚生成的回答 markdown（含引用块 `> **[n]** ❝ 原句（cite · §章节 · p.页码）` 与 `## 参考文献`）。与 claims 互斥。" },
+      depth: { type: "string", enum: ["block", "section", "doc"], description: "答案审计的回读深度（默认 section）：block=命中块±1；section=命中句所在整节；doc=该篇全文。" },
+      refs: { type: "object", additionalProperties: true, description: "可选：本轮 evidence 的编号映射 `{n:{doc_id,seq}}`。传了会加做编号是否指向同一篇的硬校验（ref_mismatch）；不传也能审。" },
       top_k: { type: "integer", description: "每条 claim 在库内取几条候选原句（默认 3，上限 10）。" },
       kb_root: { type: "string", description: "知识库目录（默认：工作区下的 .kb）。" },
     },
     output: { schema: { type: "json" }, render: withNotes("kb_verify", renderVerify), presentationMeta: verifyMeta },
     execute(args, exec) {
-      // 只传引擎认识的三个字段：cmd_verify 不吃 filters，多传会被静默忽略（暴露成参数更误导）
-      return runEngine("verify", {
-        claims: args.claims,
-        top_k: args.top_k,
-        kb_root: kbRootOf(args, exec),
-      }, exec);
+      const payload = { kb_root: kbRootOf(args, exec) };
+      if (typeof args.answer === "string" && args.answer.trim()) {
+        payload.answer = args.answer;
+        if (args.claims !== undefined) payload.claims = args.claims;
+        if (args.depth !== undefined) payload.depth = args.depth;
+        if (args.refs !== undefined) payload.refs = args.refs;
+      } else {
+        payload.claims = args.claims;
+        payload.top_k = args.top_k;
+      }
+      return runEngine("verify", payload, exec);
     },
   }));
 
@@ -3507,7 +3612,7 @@ function apply(ctx) {
   // 异步下载队列：主 agent 只投递，下载由子代理/后台任务排干（不阻塞主流程）。
   reg(tool({
     name: "kb_queue",
-    description: "论文下载队列（异步）。action='add'：把 DOI/arXiv ID 追加进 <kb_root>/download-queue.json 后**立即返回**（主 agent 继续干活，不要等下载）；action='status'：看队列计数与最近条目；action='run'：排干队列（取 max 条 pending，走完整 kb_fetch 管线：HTTP → 浏览器兜底 → 重试 → 跳过表），ingest=true 时下完直接入库。典型用法：主 agent 发现需要 A 就 add，再发现需要 B 继续 add；子代理/后台任务定期 run，跑完主 agent 用 kb_search 检查是否已入库。",
+    description: "论文下载队列（异步）。action='add'：把 DOI/arXiv ID 追加进 <kb_root>/download-queue.json 后**立即返回**（主 agent 继续干活，不要等下载）；action='status'：看队列计数与最近条目（running 超过阈值无完成记录会带 stale 标记，疑似僵死）；action='run'：排干队列（取 max 条 pending，走完整 kb_fetch 管线：HTTP → 浏览器兜底 → 重试 → 跳过表），ingest=true 时下完直接入库，budget_s 透传为整批下载总预算。典型用法：主 agent 发现需要 A 就 add，再发现需要 B 继续 add；子代理/后台任务定期 run，跑完主 agent 用 kb_search 检查是否已入库。",
     parameters: {
       action: { type: "string", enum: ["add", "status", "run"], required: true, description: "add=投递；status=查看；run=排干（会真的下载，较慢）。" },
       identifiers: { type: "array", items: { type: "string" }, description: "action=add 时的 DOI / arXiv ID 列表。" },
@@ -3515,9 +3620,12 @@ function apply(ctx) {
       max: { type: "integer", description: "action=run 时本轮最多处理几条（默认 20）。" },
       ingest: { type: "boolean", description: "action=run 时下载成功即入库（默认 false）。" },
       target_dir: { type: "string", description: "action=run 时的下载目录（默认 <kb_root>/downloads）。" },
+      budget_s: { type: "number", description: "action=run 时整批下载的总墙钟上限（秒，0=不限；默认取 KB_BATCH_BUDGET_S）。超预算会停下并把未尝试条目记 skipped/deferred。" },
     },
     output: { schema: { type: "json" }, render: renderJson },
-    timeoutMs: 300000,
+    // engine queue_run 的宿主 deadline 是 1800 s；旧 300 s 会先把长队列调用掐断，
+    // 留下 running 条目。这里覆盖整个引擎窗口。
+    timeoutMs: 1900000,
     execute(args, exec) {
       const root = kbRootOf(args, exec);
       if (args.action === "add") {
@@ -3529,6 +3637,7 @@ function apply(ctx) {
       askNetworkOnce(exec && exec.agent, exec);
       return runEngine("queue_run", {
         kb_root: root, max: args.max, ingest: args.ingest === true, target_dir: args.target_dir,
+        budget_s: args.budget_s,
         network: { env: netEnv, proxy: { env: envProxyDetect() } },
       }, exec);
     },
@@ -3664,7 +3773,7 @@ function apply(ctx) {
 
   reg(tool({
     name: "kb_status",
-    description: "查询后台任务进度或结果。大批量入库（kb_ingest）会自动转后台并返回 job_id，用本工具轮询：running 时给出已处理篇数/错误数/分块数，done 时给出 totals 与最近 20 条文件，error/not_found 时说明原因。宿主调用超时不会中断后台任务。",
+    description: "查询后台任务进度或结果。大批量入库（kb_ingest）会自动转后台并返回 job_id，用本工具轮询：running 时给出已处理篇数/错误数/分块数（长时间无进展会标 stale，疑似僵死），done 时给出 totals 与最近 20 条文件，error/not_found 时说明原因。宿主调用超时不会中断后台任务。",
     parameters: {
       job_id: { type: "string", required: true, description: "后台任务 id（kb_ingest 转后台时返回的 job_id，12 位十六进制）。" },
       kb_root: { type: "string", description: "知识库目录（默认：工作区下的 .kb）。" },
@@ -3694,7 +3803,7 @@ function apply(ctx) {
     },
   }));
 
-  console.log("[kb-rag] static tools registered (v1.7.0): kb_ingest / kb_search / kb_verify / kb_rag / kb_figures / kb_zotero / kb_dedup / kb_clear / kb_fetch / kb_queue / kb_web / kb_scope / kb_library / kb_stats / kb_status");
+  console.log("[kb-rag] static tools registered (v" + PLUGIN_VERSION + "): kb_ingest / kb_search / kb_verify / kb_rag / kb_figures / kb_zotero / kb_dedup / kb_clear / kb_fetch / kb_queue / kb_web / kb_scope / kb_library / kb_stats / kb_status");
   }   // registerAllTools()
 
   registerAllTools();
@@ -3865,7 +3974,7 @@ function apply(ctx) {
     console.error("[kb-rag] commands 服务不可用：/kb 命令未注册（工具与检索不受影响）");
   }
 
-  console.log("[kb-rag] ready (v1.7.0): " + TOTAL_TOOLS + " tools + " + (commands === undefined ? "no /kb command" : "/kb command"));
+  console.log("[kb-rag] ready (v" + PLUGIN_VERSION + "): " + TOTAL_TOOLS + " tools + " + (commands === undefined ? "no /kb command" : "/kb command"));
 }
 
 export { apply, inject, name };

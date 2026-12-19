@@ -43,9 +43,17 @@ tests/_cache/
 # ④ 测试运行日志与临时 DSH_HOME
 tests/_last_full*.txt
 tests/dsh_home/
-# ⑤ npm 包的 prepack 生成物（由 scripts/sync-agents.mjs 从仓库 agents/ 与 mcp-server/ 复制）
+# ⑤ npm 包的 prepack 生成物（由 scripts/sync-agents.mjs 从仓库真源生成）
 npm-package/agents/
 npm-package/mcp-server/
+npm-package/kb_engine.py
+npm-package/requirements.txt
+npm-package/requirements-paper.txt
+npm-package/install.cmd
+npm-package/install-codex.cmd
+# scripts/ 下除同步脚本本身外全是生成物（仓库真源在 scripts/ 与 tools/）
+npm-package/scripts/*
+!npm-package/scripts/sync-agents.mjs
 
 # ⑥ 临时工作目录 / 我自己的取证样本（含真实 DOI 与真实论文，绝不能进公开仓库）
 /_tmp/

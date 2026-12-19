@@ -2,16 +2,105 @@
 
 
 
-> **发布说明**：npm 上的 `dsh-kb-rag` 此前只发过 **1.6.8**。**1.7.0 是 1.6.8 之后的下一个发布版本**，
-> 内容包含此前四个内部开发批次（证据层 / 真实插图与引用块 / 入库实时进度 / 整理轮）与本轮新增的
-> `kb_library`、15 份技能随包（含 kb-paper）、`kb_fetch.browser_channel` 与 kb-paper 可选依赖。内部批次名
-> `1.8.0` / `1.8.1` / `1.9.0` 都**从未单独发布**，正文里出现时只是历史批次名，对外统一是 **1.7.0**。
-> 一次升级到位：`SCHEMA_VERSION` 4 → **6**（v5 新增 `figures` 表，v6 为后续纯加法），`PARSER_REV` 始终是 **5**，
-> 老库不需要重灌。安装与升级按 [`docs/INSTALL.md`](docs/INSTALL.md)，升级须知见 [`docs/UPGRADE-1.7.0.md`](docs/UPGRADE-1.7.0.md)。
+> **发布说明**：npm 上的 `dsh-kb-rag` 此前只发过 **1.6.8**。**1.7.1 是 1.6.8 之后的正式发布版本**，
+> 把四个内部开发批次（证据层 / 真实插图与引用块 / 入库实时进度 / 整理轮）的 1.7.0 功能基线与
+> 1.7.1 补丁一次发全。内部批次名 `1.7.0` / `1.8.0` / `1.8.1` / `1.9.0` 都从未分别发布；
+> 下方 `[1.7.0]` 段是功能基线记录。一次升级到位：`SCHEMA_VERSION` 4 → **6**
+> （v5 新增 `figures` 表，v6 为后续纯加法），`PARSER_REV` 始终是 **5**，老库不需要重灌。
+> 安装与升级按 [`docs/INSTALL.md`](docs/INSTALL.md)，升级须知见 [`docs/UPGRADE-1.7.0.md`](docs/UPGRADE-1.7.0.md)。
 
 
 
-## [未发版] — 2026-12-14 DSH 0.3 兼容与发布材料修订
+## [1.7.1] — 2026-12-19
+
+- **异步入库 / 重建稳定性**：零分块批次不再为了查待嵌入行或填充响应字段而冷加载嵌入模型；
+  文档/分块与向量在耗时的模型加载、编码、抽图之前分段提交，不再长时间占住 SQLite 写锁；
+  后台任务运行中 `clear` 明确拒绝并列出活跃 `job_id`，防止清库后又被后台任务回写。
+  对应补充了 `functional` 的轮询窗口、超时中止与并发回归断言。
+- **版本与发布材料**：包、宿主清单、安装器与 MCP 兜底统一为 1.7.1；插件启动日志读取包版本；
+  当前安装/排障文档统一指向 1.7.1；私有 handoff/评审取证材料移出发布树；npm 包内示例路径改用占位符。
+- **客户端清理与内置蓝色引用块**：`plugin/client.js` 与 `npm-package/lib/client.js` 移除残留的
+  `localStorage['kb-rag.chatFont']` 开关与标题栏「字」按钮；固定蓝（`#4a8cf7`）引用块卡片 CSS
+  仍由客户端始终注入，新用户无需另装样式插件即可获得蓝色卡片，且不再有任何开关入口。
+- **基线维护**：`tests/baselines/cites.json` 按当前 248 篇真实库重新标定，旧 316 篇基线保留在
+  `previous_baseline`；`call-log` 测试状态改按多重集比较，不再依赖匿名组文件名随机顺序。
+
+### 2026-12-15 可信答案主线（原 1.8.0 开发批次）
+
+- **检索范围过滤**：`kb_search` / `kb_rag` 的 `filters` 新增 `doc_id`（单篇，`docs.id`）与
+  `path_prefix`（目录/文件绝对路径前缀）。`path_prefix` 按路径边界匹配，`papers/sub` 不会误伤
+  `papers/sub2`；非法 `doc_id` 明确报错而不是静默检索全库。检索 evidence 新增 `doc_id` / `seq`，
+  `kb_stats.recent` 也带 `doc_id`，DSH / MCP 渲染面补“索引”行，方便下一轮限定单篇。
+- **`kb_verify` 答案级回读审计**：新增 `answer` 模式（与 `claims` 互斥；默认 `depth=section`，
+  可选 `block` / `doc`；可选 `refs:{n:{doc_id,seq}}` 硬校验）。按引用块查 `## 参考文献` →
+  只在对应篇内定位逐字原句 → 回读 → 输出 `checks` / `integrity` / `format` / `summary` /
+  `report_md`。覆盖引用改写/缺席/挂错/拼接、章节或作者年份漂移、推断当实测、否定翻转、
+  条件丢失、数字不在原文、无编号数字等规则；不自动在 `kb_rag` 内运行，由交付前 skill 触发。
+- **宿主接线**：DSH `kb_verify` schema 去掉 `claims` required，增加 `answer` / `depth` / `refs`；
+  MCP `kb_verify` 同步接收并返回 `report_md`；`kb-answer-quality` 技能加“交付后审计”一节。
+- **测试**：新增 `s_scope_filters.py` 与 `s_answer_audit.py`；evidence 索引行与过滤参数在 DSH/MCP
+  两侧均有静态/行为守卫。
+
+
+
+### 2026-12-15 补丁批：安装 / 队列 / 小修
+
+- **本地调用日志（1.7.1，默认关闭）**：`KB_CALL_LOG=1` 时，引擎在每条顶层命令结束时追加一行紧凑 CSV（`时间,来源,命令,状态,耗时`，典型约 25 B）。默认目录为平台用户级目录（Windows `%LOCALAPPDATA%\kb-rag\calls\v1\`、macOS `~/Library/Logs/kb-rag/calls/v1/`、Linux `${XDG_STATE_HOME:-~/.local/state}/kb-rag/calls/v1/`），可用 `KB_CALL_LOG_DIR` 覆盖且只接受本地绝对路径；工作区 `.kb-rag/engine.env` 不能开启或重定向日志。按工作区与库根的匿名摘要分组（blake2s，原始路径不落盘），单文件 64 KiB、保留 `.1.csv`、最多 16 组（约 2 MiB）。只记录完成时间、来源（DSH/MCP/CLI）、命令名、状态（0 成功 / 1 业务失败 / 2 异常）与耗时；查询文本、参数、文档/路径和错误详情一律不记录。日志写入失败或锁竞争静默跳过，不影响业务结果。DSH 与 MCP 通过内部 `--kb-origin` 标记来源。
+- **npm 适配器补齐 `mcp<2` vendoring**：宿主 Python 已有 mcp 2.x 时，`npx dsh-kb-rag install
+  --agent codex|claude-code` 不再把它当作“mcp 可用”，也不再用 `pip install -r` 降级宿主环境；
+  改为把 `mcp>=1.2.0,<2` 装进临时目录供预冒烟使用，物化后复制到插件的 `mcp1/`（`server.py`
+  原生优先加载）。`--doctor` 会明确报“宿主 mcp 2.x / 使用插件自带 mcp1/”或给出 `--force`
+  重装提示。探针同时看 `FastMCP` 是否可导入，而不只看 `import mcp`。
+- **队列与后台任务僵死检测**：`kb_queue status` 对 running 超过 `KB_QUEUE_STALE_S`（默认 3600 s）
+  的条目标 `stale:true` / `age_s` 并返回 `stale_running` / `stale_after_s`；`kb_status` 对
+  job/progress 长时间无更新（优先看 progress 文件 mtime，避免长任务误判）标 `stale:true`，
+  状态仍保持 `running`、不自动删除或改写任务。`kb_queue run` 支持 `budget_s` 透传到整批
+  下载，`kb_queue` 工具超时由 300 s 提升到覆盖 `queue_run` 的 30 分钟引擎窗口；`kb_status`
+  卡片对 stale 任务显示“疑似僵死”。
+- **小修**：`cmd_fetch` 在预算用尽但没有失败项需要浏览器兜底时不再误报
+  `browser_channel=skipped_budget`（同时避免 note 出现重复句号）；请求入口统一展开
+  `kb_root` / `zotero_db` 的 `~`（并补 `connect` / `_find_zotero_db` 的直接调用路径）；
+  引文首作者匹配对 Latin 姓氏改为词边界，避免 `Anderson` 命中 `Andersonx`。
+- **测试**：新增 `s_patch_171.py`（路径 / 姓氏 / fetch 状态 / 队列与 job stale / budget 透传）、
+  `s_call_log.py`（默认关闭 / 来源 / 体积 / 轮转 / 隐私 / 并发）与
+  `s_adapter_171.mjs`（假 mcp 1.x/2.x 包验证探针、vendoring 代码守卫）；测试框架给
+  Node suite 注入 `KB_TEST_PYTHON`。
+
+
+
+### 2026-12-15 npm 包生成物单源化
+
+- **不再把 prepack 生成物 tracked 进 git**：`npm-package/kb_engine.py`、`npm-package/scripts/`
+  下的副本、`requirements*.txt`、`install*.cmd` 继续由 `npm-package/scripts/sync-agents.mjs`
+  从仓库真源生成，现统一写入 `.gitignore`；共移出约 1.97 万行重复副本，npm tarball 的文件与
+  运行内容不变。
+- 测试框架前置会自动执行一次 `sync-agents.mjs`（生成物 ignored，不影响工作树快照）；
+  仓库根 `package.json` 增加 `prepare` 钩子，源码/GitHub 方式安装时同样先物化生成物。
+- 文档与 skills 中“双份引擎逐字节/改完手动 cp”的说明同步为“单源 + prepack/测试前置生成”；
+  `s_static` 新增“生成物不得重新 tracked”守卫。
+
+
+
+### 2026-12-15 新用户首轮自动可见并调用 skill
+
+- **新用户装完插件就能看到技能**：DSH「设置 → 插件 → 添加插件」只安装 npm 包，不运行
+  `install.ps1` 的技能复制步骤；之前 `<DSH_HOME>/skills` 为空时，模型连 `00-index` 都看不到。
+  现在 `lib/index.js` 通过 DSH `skills` 服务把包内 `skills/` 注册为 `kb-rag-bundled` provider
+  （rank 600），技能随插件装载立即进入会话技能目录；`<DSH_HOME>/skills` 里用户自己的副本
+  （rank 400）仍优先，本地修改不会被覆盖。
+- **第一轮就要求模型调用 skill**：新增 `systemPrompt.section`（`plugin:kb-rag:skills`），在模型
+  第一次回复前明确要求：任务涉及 kb-rag 时，即使使用者没有提到 skill，也必须先调用
+  `skill({name:"00-index"})`。`skill` 工具在当前 scope 不可见时该段自动隐藏；会话已加载过
+  00-index 则不重复调用。此前 `skills-present` 放在 `session` 规则里，但 `sessionNotes` 从未
+  被宿主调用，属于死代码，本次移除。
+- **工具描述纠正**：`skills-router` 不再让模型“读 skills/00-index.md”（插件安装后该相对路径并
+  不可用），改为调用 `skill` 工具加载 `00-index`。
+- **测试**：`s_plugin_harness` 新增断言覆盖 bundled provider 注册、候选形状 / rank、折叠
+  frontmatter 解析、目录型 skill 的 resourceBase，以及首轮系统提示文案。
+
+
+
+### 2026-12-14 DSH 0.3 兼容与发布材料修订
 
 - **DSH 0.3 兼容**：`package.json` 与 `npm-package/package.json` 增加
   `engines.dsh: ">=0.2.1-rc.2 <0.4.0"`，`@deepseek-ai/dsh-tools` peer 范围同步到 `<0.4.0`；
@@ -39,7 +128,7 @@
 
 ---
 
-## [未发版] — 2026-12-11 本地修复（下载策略器 / 事件驱动 / Science 登录提示）
+### 2026-12-11 本地修复（下载策略器 / 事件驱动 / Science 登录提示）
 
 - `kb_fetch` 下载策略器：严格限速 + 随机抖动（全局/同 host 间隔、burst 长停顿、每小时硬上限、带宽上限）。
   `tools/fetch_policy.mjs` 与引擎 Python 兜底共用 `~/.kb-rag/fetch-policy.json`；`KB_FETCH_POLICY=off` 只留给测试/紧急。
@@ -55,9 +144,9 @@
   原样告诉用户（先让用户做一次手动验证/登录点击），不要只报"下载失败"；userHints 同步给出可执行的两步。
 
 
-## [1.7.0] — 2026-12-11
+## [1.7.0] — 2026-12-11（功能基线，未单独发布）
 
-> 1.6.8 之后的下一个发布版本：新增工具 `kb_library`（按领域分目录树）、`kb_fetch` 的 `browser_channel`
+> 1.7.1 并入的 1.7.0 功能基线：新增工具 `kb_library`（按领域分目录树）、`kb_fetch` 的 `browser_channel`
 > 结构化字段、技能随包分发（15 份落 `<DSH_HOME>/skills`）、`kb_queue status` 就地纠偏、kb-paper
 > 论文流水线可选依赖（`-WithPaper`）；引擎 `VERSION` 3.5.0 → **3.7.6**。
 > **库结构**：`SCHEMA_VERSION` 4 → **6**（纯加法），`PARSER_REV` 始终 **5** —— 老库不需要重灌，装完重启即可。
@@ -68,7 +157,7 @@
 本版打包后做了四路独立评审，发布前修掉 2 条 P0 + 7 条 P1（全部有实测证据）：
 
 - **适配器**：`agents/lib/mcpsmoke.mjs` / `scripts/mcp_smoke.py` 的结构集常量 13 → **14**（新增 `kb_library` 后漏改，会让 `npx dsh-kb-rag install --agent …` 的 MCP 冒烟失败）。
-- **npm 首页**：包内 `README.md` 的当前版本口径统一为 **1.7.0**，工具表 13 → **15**（补 `kb_queue`），安装命令/适配器计数/`kb_fetch.browser_channel`/技能落位补全。
+- **npm 首页**：包内 `README.md` 的版本口径当时统一为 **1.7.0**（正式发布版本为 1.7.1），工具表 13 → **15**（补 `kb_queue`），安装命令/适配器计数/`kb_fetch.browser_channel`/技能落位补全。
 - **脱敏**：随包发布的技能与宿主文档里的真实研究领域/论文/个人路径/设备型号换成石墨烯 CVD 或占位；发版清单的脱敏扫描边界从 `git ls-files` 改成"解包产物全量"。
 - **`kb_library`**：落位失败不再静默（进 `skipped` + `failed_place`，且旧副本不被 prune 误删）；`build` 在库不存在/空库覆盖已有目录树时拒绝执行；`mode=copy` 重建幂等；`prune` 字符串语义、catalog 链接 URL 编码、CSV DOI 防公式注入、作者字段消毒等一并修。
 - **队列**：`kb_queue` 的 `https://doi.org/…` / `arXiv:…` 标识符先归一化再回填，不再永久卡 `running`。

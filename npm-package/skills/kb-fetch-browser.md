@@ -10,8 +10,8 @@ dsh: true
 # kb_fetch 浏览器下载通道（2026-12 实测总结）
 
 > 改这里就够了：本文件是这套流程的**唯一说明源**。代码在 `tools/doi_pdf_browser.mjs`，
-> 引擎在 `kb_engine.py` 的 `cmd_fetch`；两者改完记得 `cp kb_engine.py npm-package/kb_engine.py`
-> 与 `cp tools/doi_pdf_browser.mjs npm-package/scripts/`（测试会查双份引擎哈希）。
+> 引擎在 `kb_engine.py` 的 `cmd_fetch`；改完跑 `node npm-package/scripts/sync-agents.mjs`
+> 生成 `npm-package/` 下的副本（测试前置会自动同步；生成物不入库，不要手改）。
 
 ## 0. 一句话
 

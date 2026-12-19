@@ -1,6 +1,6 @@
 ---
 name: kb-release
-description: kb-rag 发版收口清单：版本号真源对齐、双份引擎逐字节、全量测试闸门、npm pack 后 143 文件核对（含 15 份 skills/）、公开仓库脱敏扫描、minimumReleaseAge 与装后四项验证
+description: kb-rag 发版收口清单：版本号真源对齐、npm 包生成物自动同步、全量测试闸门、npm pack 后 133 文件核对（含 15 份 skills/）、公开仓库脱敏扫描、minimumReleaseAge 与装后四项验证
 whenToUse: 准备 npm publish / 打 tag / 发 GitHub release / 给别人一套新的发行包；或"发版前先检查一遍"
 role: tool-use
 enabled: true
@@ -10,7 +10,7 @@ dsh: true
 
 # 发版收口（改代码 → 可发布 → 装机可验证）
 
-这条流程的顺序不能换：**版本对齐 → 双份一致 → 全量测试 → 打包核对 → 脱敏 → 发布 → 装后四项验证**。
+这条流程的顺序不能换：**版本对齐 → 生成物同步 → 全量测试 → 打包核对 → 脱敏 → 发布 → 装后四项验证**。
 任何一步红了就回到改代码，不要「先发出去再修」。
 
 ## 1. 版本号：两处真源，其余都是占位
@@ -38,19 +38,20 @@ grep -rnE '当前[^，。]*1\.[0-9]+\.[0-9]+|Tools \([0-9]+\)|个业务工具|re
 
 几条 grep 必须指向同一批次：断言字符串 == 当前 `kb_engine.VERSION`；README 里 `@<ver>` == 包版本；「当前」版本串只有一个值（历史记录要写成「1.7.0 时实测」）。
 
-## 2. 双份引擎 + 静态守卫
+## 2. 生成物同步 + 静态守卫
 
 ```bash
-cmp kb_engine.py npm-package/kb_engine.py && echo TWIN_OK   # 必须逐字节
+node npm-package/scripts/sync-agents.mjs                     # 生成 npm-package/kb_engine.py、scripts/ 等（均已 ignored）
 python tests/run.py --only static                            # 命令表/工具数/manifest 双向一致
 ```
 
-双份不一致时**不要**用 `--fix-twin` 掩盖：先想清楚哪一份才是对的（改的是仓库根，然后 `cp` 到 `npm-package/`）。
+`npm-package/` 下的引擎与脚本副本现在是生成物：只改仓库根的真源，然后重新生成；测试前置也会自动同步。
+生成物不进 git，不要手改 `npm-package/kb_engine.py` 或 `npm-package/scripts/` 里的副本。
 
 ## 3. 全量测试（发版闸门）
 
 ```bash
-python tests/run.py          # 快速档：28 套件 / ~1080 断言 / 约 2 min
+python tests/run.py          # 快速档：33 套件 / 1174 断言 / 约 3.0 min
 python tests/run.py --all    # 含 slow（真库数据驱动），发版前至少跑一次
 ```
 
@@ -64,7 +65,7 @@ cd npm-package
 npm pack --pack-destination "<dist>"
 ```
 
-期望 `total files: 143`（其中 `skills/` **15 份**：14 单文件 + `kb-paper/` 目录）。解包后逐文件对比已装包（这一步抓到过"版本号对了、文件还是旧的"）：
+期望 `total files: 133`（其中 `skills/` **15 份**：14 单文件 + `kb-paper/` 目录）。解包后逐文件对比已装包（这一步抓到过"版本号对了、文件还是旧的"）：
 
 ```bash
 TMP=$(mktemp -d); tar -xzf <dist>/dsh-kb-rag-<ver>.tgz -C "$TMP"
@@ -78,7 +79,7 @@ while IFS= read -r f; do cmp -s "$f" "$INST/$f" || echo "DIFF $f"; done \
 
 **边界是打包产物，不是 `git ls-files`。** 新文件（`agents/**`、`docs/skills/**`、`npm-package/skills/**`、
 部分 install 脚本）常常还没 `git add`，只扫 tracked 会**假绿**——这次发版就是在这个盲区里把个人盘路径、
-设备型号和别人的论文案例放进了包。正确做法是把包**解出来全量扫**（143 文件）：
+设备型号和别人的论文案例放进了包。正确做法是把包**解出来全量扫**（133 文件）：
 
 ```bash
 cd npm-package
@@ -118,11 +119,11 @@ npm view dsh-kb-rag@<ver> version        # registry 可查
 
 1. `node_modules/dsh-kb-rag/package.json` 的 `version`
 2. profile `package.json` 的 `dsh.profile.bundles` 里有 `dsh-kb-rag`
-3. 包内 `kb_engine.py` 与仓库副本 `cmp` 通过；
+3. 包内 `kb_engine.py` 与仓库根真源 `cmp` 通过（prepack 自动生成）；
 4. `<DSH_HOME>/skills/` 里有 **15 份**（14 单文件 + `kb-paper/` 目录）—— 少一份就说明 5.5/6 步骤没跑（`install.ps1 -ForceSkills` / `FORCE_SKILLS=1` 可强制覆盖本地已改版本）
 
 > `desktop` profile 不接受 `dsh plugin add`（报 `profile "desktop" is managed exclusively by the Electron application`）。
-> 本地验证只能走文件级替换：`npm pack` → 备份 `node_modules/dsh-kb-rag` → 拷差异文件 → 143 文件复核 → 重启 DSH。
+> 本地验证只能走文件级替换：`npm pack` → 备份 `node_modules/dsh-kb-rag` → 拷差异文件 → 133 文件复核 → 重启 DSH。
 
 ## 8. 回滚
 

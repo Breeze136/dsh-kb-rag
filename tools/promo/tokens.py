@@ -551,7 +551,7 @@ COPY.update({
         "zh": dict(
             no="08 / 08", tag="开始用 · INSTALL", title=["装一次，", "论文不上传"],
             steps=[
-                ("DSH", "设置 → 插件 → 搜索 kb-rag → 安装 1.7.0"),
+                ("DSH", "设置 → 插件 → 搜索 kb-rag → 安装 1.7.1"),
                 ("Codex / Claude Code", "npx dsh-kb-rag install --agent codex|claude-code"),
                 ("你的库", "一个 SQLite 文件，可备份、可复制、可删除"),
             ],
@@ -563,7 +563,7 @@ COPY.update({
         "en": dict(
             no="08 / 08", tag="INSTALL", title=["Install once.", "Nothing uploaded."],
             steps=[
-                ("DSH", "Settings → Plugins → search kb-rag → install 1.7.0"),
+                ("DSH", "Settings → Plugins → search kb-rag → install 1.7.1"),
                 ("Codex / Claude Code", "npx dsh-kb-rag install --agent codex|claude-code"),
                 ("Your library", "one SQLite file — back it up, copy it, delete it"),
             ],
@@ -643,9 +643,9 @@ COPY.update({
             window="DSH · 会话",
             placeholder="输入消息…",
             send_hint="Enter 发送",
-            prompt="把 D:/papers 里新增的 PDF 入库，重复的跳过，坏的记下来，别中断。",
-            prompt_v="把 D:/papers 里的 PDF 入库，重复跳过，坏的记下。",
-            prompt_v_lines=["把 D:/papers 里的 PDF 入库，", "重复跳过，坏的记下。"],
+            prompt="把 D:/your-papers 里新增的 PDF 入库，重复的跳过，坏的记下来，别中断。",
+            prompt_v="把 D:/your-papers 里的 PDF 入库，重复跳过，坏的记下。",
+            prompt_v_lines=["把 D:/your-papers 里的 PDF 入库，", "重复跳过，坏的记下。"],
             assistant1="开始入库：解析 → 切块 → 本地嵌入。",
             card_tag="kb_ingest · 入库",
             status_running="运行中",
@@ -673,9 +673,9 @@ COPY.update({
             window="DSH · chat",
             placeholder="Message…",
             send_hint="Enter to send",
-            prompt="Ingest the new PDFs in D:/papers; skip duplicates, log broken files, don't stop.",
-            prompt_v="Ingest D:/papers; skip duplicates, log broken files.",
-            prompt_v_lines=["Ingest D:/papers; skip duplicates,", "log broken files."],
+            prompt="Ingest the new PDFs in D:/your-papers; skip duplicates, log broken files, don't stop.",
+            prompt_v="Ingest D:/your-papers; skip duplicates, log broken files.",
+            prompt_v_lines=["Ingest D:/your-papers; skip duplicates,", "log broken files."],
             assistant1="Starting: parse → chunk → embed locally.",
             card_tag="kb_ingest · ingest",
             status_running="running",

@@ -668,6 +668,14 @@ def _evidence_rows(box, item, opts):
     if isinstance(loc, str) and loc.strip():
         rows.extend(box.wrapped(g["arrow"] + " 定位：" + _plain(loc), "dim", prefix="    ",
                                 max_rows=2))
+    id_bits = []
+    if isinstance(item.get("doc_id"), int):
+        id_bits.append("doc_id=%s" % item["doc_id"])
+    if isinstance(item.get("seq"), int):
+        id_bits.append("seq=%s" % item["seq"])
+    if id_bits:
+        rows.extend(box.wrapped(g["arrow"] + " 索引：" + " · ".join(id_bits), "dim",
+                                prefix="    ", max_rows=1))
     return rows
 
 

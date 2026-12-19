@@ -200,6 +200,60 @@ function hasPythonModule(ctx, moduleName) {
   return pythonRun(ctx, ["-c", code], { timeout: 20000, quiet: true });
 }
 
+/**
+ * 探测宿主解释器的 mcp 是否真的能被 server.py 使用。
+ * 只看“能 import mcp”不够：mcp 2.x 把 FastMCP 改名为 MCPServer，import mcp 成功但
+ * from mcp.server.fastmcp import FastMCP 会失败。此时不能 pip install -r（会把宿主
+ * 环境里的 mcp 2.x 降级），应改为把 mcp<2 装进插件自带 mcp1/。
+ */
+export function probeMcp(ctx, extraEnv) {
+  const code = [
+    "import importlib.util, json",
+    "from importlib import metadata as md",
+    "out = {'installed': False, 'version': '', 'compatible': False, 'error': ''}",
+    "try:",
+    "    out['installed'] = importlib.util.find_spec('mcp') is not None",
+    "except Exception as e:",
+    "    out['error'] = type(e).__name__ + ': ' + str(e)[:160]",
+    "if out['installed']:",
+    "    try:",
+    "        out['version'] = md.version('mcp')",
+    "    except Exception:",
+    "        pass",
+    "    try:",
+    "        from mcp.server.fastmcp import FastMCP",
+    "        out['compatible'] = True",
+    "    except Exception as e:",
+    "        out['error'] = type(e).__name__ + ': ' + ' '.join(str(e).split())[:200]",
+    "print(json.dumps(out))",
+  ].join("\n");
+  const res = pythonRun(ctx, ["-c", code], {
+    timeout: 30000, quiet: true, ...(extraEnv ? { env: extraEnv } : {}),
+  });
+  const line = String(res.stdout || "").trim().split(/\r?\n/)
+    .filter((l) => l.trim().startsWith("{")).pop() || "";
+  try {
+    const parsed = JSON.parse(line);
+    return {
+      installed: parsed.installed === true,
+      compatible: parsed.compatible === true,
+      version: String(parsed.version || ""),
+      error: String(parsed.error || ""),
+    };
+  } catch {
+    return {
+      installed: false, compatible: false, version: "",
+      error: res.stderr ? tail(res.stderr, 200) : "mcp 探测没有输出",
+    };
+  }
+}
+
+/** 给探针/冒烟用的 PYTHONPATH（保留调用方已有的 PYTHONPATH）。 */
+export function mcpVendorEnv(vendorDir) {
+  const inherited = process.env.PYTHONPATH || "";
+  return { PYTHONPATH: [vendorDir, inherited].filter(Boolean).join(path.delimiter) };
+}
+
 /** 插件条目归一化：各家字段名不一样，统一成内部形状再判。
  *  - Codex：`{pluginId, name, marketplaceName, version, installed:bool, enabled:bool, source:{path}}`
  *  - Claude Code：`{id:"kb-rag@dsh-kb-rag", version, scope, enabled:bool, installPath, readFromFolder,
@@ -521,7 +575,8 @@ export function plan(ctx) {
   sDeps.planned((options.skipPip
     ? "--skip-pip：跳过 pip install"
     : `python -m pip install -r ${paths.requirementsPath || "<缺少 mcp-server/requirements.txt>"}`
-      + `；缺 fitz/numpy/faiss/sentence_transformers 时再装 ${paths.appRequirementsPath || "<内置包列表>"}`) + paperPlan);
+      + `；缺 fitz/numpy/faiss/sentence_transformers 时再装 ${paths.appRequirementsPath || "<内置包列表>"}`
+      + "；若宿主 mcp 是 2.x 则不降级宿主环境，改为把 mcp<2 装进插件自带 mcp1/") + paperPlan);
   if (!options.skipPip) {
     sDeps.command(`python -m pip install -r "${paths.requirementsPath || "<requirements.txt>"}"`);
     sDeps.command(`python -m pip install -r "${paths.appRequirementsPath || "<requirements.txt>"}"   # 仅当检索栈缺模块`);
@@ -615,7 +670,10 @@ export async function apply(ctx) {
   const sDeps = ui.step("Python 依赖");
   const HEAVY_MODULES = ["fitz", "numpy", "faiss", "sentence_transformers"];
   const missingHeavy = () => HEAVY_MODULES.filter((name) => hasPythonModule(ctx, name).code !== 0);
-  const mcpReady = () => hasPythonModule(ctx, "mcp").code === 0;
+  let mcpInfo = probeMcp(ctx);
+  let mcpVendorDir = null;
+  const mcpReady = () => mcpInfo.compatible;
+  const vendorEnv = () => (mcpVendorDir ? mcpVendorEnv(mcpVendorDir) : null);
   const pipInstall = (args, label, hint) => {
     const res = pythonRun(ctx, ["-m", "pip", "install", ...args], { step: sDeps, timeout: 1800000 });
     if (res.code !== 0) {
@@ -626,21 +684,47 @@ export async function apply(ctx) {
   };
 
   if (options.skipPip) {
-    const lacking = [...(mcpReady() ? [] : ["mcp"]), ...missingHeavy()];
+    const lacking = [...(mcpReady() ? []
+      : [mcpInfo.installed ? `mcp（宿主 ${mcpInfo.version || "版本不兼容"}，需要插件自带 mcp1/）` : "mcp"]),
+    ...missingHeavy()];
     if (!lacking.length) sDeps.skip("--skip-pip：mcp 与检索栈已就绪");
     else sDeps.warn(`--skip-pip：跳过依赖安装，但缺 ${lacking.join("、")} —— 冒烟与检索很可能失败`);
   } else {
     // 4a) MCP 运行时
     if (mcpReady()) {
-      sDeps.note("mcp 已可导入（跳过 MCP 运行时安装）");
+      sDeps.note(`mcp ${mcpInfo.version || ""} 已可导入（宿主解释器，跳过 MCP 运行时安装）`);
+    } else if (mcpInfo.installed) {
+      // 宿主已有 mcp 但不兼容（通常是 2.x 把 FastMCP 改名）：不降级宿主环境，
+      // 把 mcp<2 装进临时 mcp1/；预冒烟经 PYTHONPATH 使用，物化后再复制进插件。
+      mcpVendorDir = fs.mkdtempSync(path.join(os.tmpdir(), "kbrag-mcp1-"));
+      process.once("exit", () => {
+        try { fs.rmSync(mcpVendorDir, { recursive: true, force: true }); } catch { /* 已清理 */ }
+      });
+      sDeps.note(`宿主 mcp ${mcpInfo.version || ""} 与 server.py 不兼容 → 安装 mcp<2 到插件自带 mcp1/（不降级宿主环境）`);
+      const vendorRes = pythonRun(ctx, [
+        "-m", "pip", "install", "--target", mcpVendorDir, "--no-warn-script-location", "mcp>=1.2.0,<2",
+      ], { step: sDeps, timeout: 1800000 });
+      if (vendorRes.code !== 0 || !fs.existsSync(path.join(mcpVendorDir, "mcp"))) {
+        sDeps.fail(`插件自带 mcp<2 安装失败：${describeFailure(vendorRes, 800)}`,
+          `${python.executable} -m pip install --target "${mcpVendorDir}" "mcp>=1.2.0,<2"`);
+        return { ok: false, exitCode: 1 };
+      }
+      mcpInfo = probeMcp(ctx, vendorEnv());
+      if (!mcpInfo.compatible) {
+        sDeps.fail(`插件自带 mcp1 仍无法导入：${mcpInfo.error || "unknown"}`,
+          `${python.executable} -m pip install --target "${mcpVendorDir}" "mcp>=1.2.0,<2"`);
+        return { ok: false, exitCode: 1 };
+      }
+      sDeps.note(`插件自带 mcp<2 运行时就绪（${mcpInfo.version || "1.x"}）· ${(vendorRes.ms / 1000).toFixed(1)}s`);
     } else if (!paths.requirementsPath) {
       sDeps.warn("找不到 mcp-server/requirements.txt，跳过 MCP 运行时安装");
     } else {
       const done = pipInstall(["-r", paths.requirementsPath], "pip install -r mcp-server/requirements.txt",
         `${python.executable} -m pip install -r "${paths.requirementsPath}"`);
       if (!done.ok) return { ok: false, exitCode: 1 };
-      if (!mcpReady()) {
-        sDeps.fail("pip 退出码为 0，但 import mcp 仍失败（多半是装进了别的解释器）",
+      mcpInfo = probeMcp(ctx);
+      if (!mcpInfo.compatible) {
+        sDeps.fail("pip 退出码为 0，但仍无法导入可用的 MCP 运行时（多半是装进了别的解释器）",
           `${python.executable} -m pip install -r "${paths.requirementsPath}"`);
         return { ok: false, exitCode: 1 };
       }
@@ -698,7 +782,7 @@ export async function apply(ctx) {
     }
 
     if (mcpReady() && !missingHeavy().length) {
-      sDeps.ok(`依赖齐全（${python.executable}）：mcp + fitz/numpy/faiss/sentence_transformers`);
+      sDeps.ok(`依赖齐全（${python.executable}）：${mcpVendorDir ? "插件自带 mcp1/" : "mcp"} + fitz/numpy/faiss/sentence_transformers`);
     }
   }
 
@@ -708,6 +792,7 @@ export async function apply(ctx) {
     sSmoke.fail("找不到 mcp-server/server.py", "确认仓库完整，或在包目录内提供 mcp-server/");
     return { ok: false, exitCode: 3 };
   }
+  const mcpSmokeEnv = vendorEnv();
   const smoke = await smokeMCP({
     python: python.executable,
     serverPy: paths.serverPy,
@@ -717,6 +802,7 @@ export async function apply(ctx) {
     timeout: 60000,
     expectedVersion: ctx.expectedVersion || "",
     clientVersion: ctx.expectedVersion || "",
+    ...(mcpSmokeEnv ? { env: mcpSmokeEnv } : {}),
   });
   if (!smoke.ok) {
     sSmoke.fail(smoke.error || "MCP 冒烟失败", `${python.executable} -m pip install -r "${paths.requirementsPath || "mcp-server/requirements.txt"}"`);
@@ -736,6 +822,19 @@ export async function apply(ctx) {
     return { ok: false, exitCode: 3 };
   }
   sMat.ok(`${mat.files} 个文件 → ${mat.targetDir}（注入 ${mat.runtimeFiles.join("、")} + kb_engine.py）`);
+  if (mcpVendorDir) {
+    try {
+      const dest = path.join(mat.pluginDir, "mcp1");
+      fs.rmSync(dest, { recursive: true, force: true });
+      fs.cpSync(mcpVendorDir, dest, { recursive: true });
+      if (!fs.existsSync(path.join(dest, "mcp"))) throw new Error("复制后找不到 mcp/");
+      sMat.note(`插件自带 mcp<2 运行时就绪：${dest}`);
+      try { fs.rmSync(mcpVendorDir, { recursive: true, force: true }); } catch { /* 退出钩子兜底 */ }
+    } catch (err) {
+      sMat.fail(`复制插件自带 mcp<2 运行时失败：${err.message}`, "检查临时目录与磁盘空间后重跑");
+      return { ok: false, exitCode: 3 };
+    }
+  }
 
   // 7) 物化后冒烟：这时 kb_engine.py 的相对位置才算真正被验证（缺它工具会被隔离到 <8 个）
   const sSmoke2 = ui.step("物化后冒烟");
@@ -1017,12 +1116,28 @@ export async function doctor(ctx) {
     check("Python", "ok", `${[python.command, ...python.args].join(" ")} → ${python.version} · ${python.executable}`);
   }
 
+  let doctorMcpEnv = null;
   // 依赖
   if (python.found) {
-    const probe = hasPythonModule(ctx, "mcp");
-    check("Python 依赖（mcp）", probe.code === 0 ? "ok" : "fail",
-      probe.code === 0 ? "import mcp 可用" : "import mcp 失败（MCP 服务起不来）",
-      probe.code === 0 ? undefined : `${python.executable} -m pip install -r "${paths.requirementsPath || "mcp-server/requirements.txt"}"`);
+    const hostMcp = probeMcp(ctx);
+    const vendorDir = path.join(paths.pluginDir, "mcp1");
+    const vendorPrefix = fs.existsSync(path.join(vendorDir, "mcp")) ? mcpVendorEnv(vendorDir) : null;
+    const vendorMcp = vendorPrefix ? probeMcp(ctx, vendorPrefix) : null;
+    const usingVendor = !hostMcp.compatible && vendorMcp && vendorMcp.compatible;
+    if (hostMcp.compatible) {
+      check("Python 依赖（mcp）", "ok", `mcp ${hostMcp.version || ""} 可用（宿主解释器）`);
+    } else if (usingVendor) {
+      doctorMcpEnv = vendorPrefix;
+      check("Python 依赖（mcp）", "ok",
+        `宿主 mcp ${hostMcp.version || "?"} 不兼容；使用插件自带 mcp1/（${vendorMcp.version || "1.x"}）`);
+    } else if (!hostMcp.installed) {
+      check("Python 依赖（mcp）", "fail", "import mcp 失败（MCP 服务起不来）",
+        `${python.executable} -m pip install -r "${paths.requirementsPath || "mcp-server/requirements.txt"}"`);
+    } else {
+      check("Python 依赖（mcp）", "fail",
+        `宿主 mcp ${hostMcp.version || "?"} 与 server.py 不兼容，且插件没有自带 mcp1/`,
+        `重装：node agents/install.mjs --agent ${adapter.id} --yes --force（会把 mcp<2 装进插件 mcp1/，不降级宿主环境）`);
+    }
   } else {
     check("Python 依赖（mcp）", "skip", "Python 缺失，跳过");
   }
@@ -1070,6 +1185,7 @@ export async function doctor(ctx) {
         timeout: 60000,
         expectedVersion: ctx.expectedVersion || "",
         clientVersion: ctx.expectedVersion || "",
+        ...(doctorMcpEnv ? { env: doctorMcpEnv } : {}),
       });
       const contractNote = (smoke.contractWarnings || []).length ? ` · ${smoke.contractWarnings[0]}` : "";
       check("MCP 冒烟", smoke.ok ? "ok" : "warn",

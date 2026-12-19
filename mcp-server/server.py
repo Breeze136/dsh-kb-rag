@@ -58,7 +58,7 @@ except ImportError:
     raise
 
 
-def _package_version(fallback="1.7.0"):
+def _package_version(fallback="1.7.1"):
     """插件版本：serverInfo.version 必须与 marketplace / plugin 的版本对得上。
 
     候选路径按宿主形态区分（按顺序试，第一个拿到真版本就返回）：
@@ -405,15 +405,18 @@ async def kb_search(query: str, depth: str | None = None, top_k: int | None = No
                     neighbors: bool | None = None, cache: str | None = None,
                     kb_root: str = "", authors: str = "", title: str = "",
                     journal: str = "", kind: str = "", section: str = "",
-                    year: str | int | None = None, format: str = "auto") -> str:
-    """在知识库中做混合检索（关键词 BM25 + 向量余弦 RRF 融合），返回最相关片段及精确来源（文件/标题/作者/年份/期刊/DOI/章节）。depth 双模式：quick（默认）=快速检索，查到信息马上给——工具返回后立即作答，一两句话直接给用户要的信息，不展开背景不做延伸分析；deep=深度检索，bge-reranker 精排 + 引文链 + 关联文献（适合领域调研与综述性问题）。query 用**英文术语串**——库内正文以英文为主，中文问句会让 BM25 关键词路空转、只靠向量侧跨语言匹配，命中明显更差；写法为 3–12 个词，结构「材料/体系 + 方法/工艺 + 性质/表征」（如 "graphene CVD copper single crystal nucleation suppression"），不要用整句问句，年份/期刊/作者请放 filters，需要中文文献时用用户原话另发一条中文查询；引擎按原样检索，不会替你翻译。mode 可选 keyword/vector/hybrid（默认 hybrid）。filters 用 authors/title/journal/kind/section/year（year 可用 ">=2020" 形式）做元数据预过滤；journal 由入库时自动抽取（PDF 元数据 / XMP / 引证行），老库可用引擎 `meta_fix` 按 DOI 回填，抓不到的为 NULL。回答用户时必须标注来源：有 DOI 用 [作者, 年份, 期刊](https://doi.org/DOI)，无 DOI 用 [作者, 年份, 文件名]。
+                    year: str | int | None = None, doc_id: int | None = None,
+                    path_prefix: str = "", format: str = "auto") -> str:
+    """在知识库中做混合检索（关键词 BM25 + 向量余弦 RRF 融合），返回最相关片段及精确来源（文件/标题/作者/年份/期刊/DOI/章节）。depth 双模式：quick（默认）=快速检索，查到信息马上给——工具返回后立即作答，一两句话直接给用户要的信息，不展开背景不做延伸分析；deep=深度检索，bge-reranker 精排 + 引文链 + 关联文献（适合领域调研与综述性问题）。query 用**英文术语串**——库内正文以英文为主，中文问句会让 BM25 关键词路空转、只靠向量侧跨语言匹配，命中明显更差；写法为 3–12 个词，结构「材料/体系 + 方法/工艺 + 性质/表征」（如 "graphene CVD copper single crystal nucleation suppression"），不要用整句问句，年份/期刊/作者请放 filters，需要中文文献时用用户原话另发一条中文查询；引擎按原样检索，不会替你翻译。mode 可选 keyword/vector/hybrid（默认 hybrid）。filters 用 authors/title/journal/kind/section/year（year 可用 ">=2020" 形式）做元数据预过滤，doc_id / path_prefix 做范围过滤（只看某一篇或某个文件夹）；journal 由入库时自动抽取（PDF 元数据 / XMP / 引证行），老库可用引擎 `meta_fix` 按 DOI 回填，抓不到的为 NULL。回答用户时必须标注来源：有 DOI 用 [作者, 年份, 期刊](https://doi.org/DOI)，无 DOI 用 [作者, 年份, 文件名]。
     证据升级参数（1.7.0）：quote=命中所在**原句逐字**（默认开，便宜）、context=原句前后各几句、paragraph=原文整段、neighbors=相邻块、detail=一次开齐 paragraph+neighbors（默认 quick 关 / deep 开，最贵）。写数字时只引用 quote 的原句逐字，不要用一句话概括替代；返回里的 flags 有三个可能值（[数值] / [推断性措辞] / [邻近句推断]），后两者表示原句只是作者推断或预期，不能当实测。
     format 展示形态（默认 auto）：auto=按宿主能力选（非 TTY 一律 markdown，避免管道/日志里混进 ANSI）；markdown=现有格式，逐字不变；terminal=宽度自适应的框线卡片（宽度取 KB_MCP_WIDTH，默认 100，钳制 40–200；KB_MCP_COLOR=0 关色；不支持 Unicode 的控制台自动降级 ASCII 框线）——给 Codex 这类没有 markdown 渲染器的 TUI/桌面宿主用；json=结构化结果，便于别的宿主或脚本再渲染。"""
     depth = _resolve_depth(depth, "quick")
     mode = _resolve_mode(mode, "hybrid")
     cache = _resolve_cache(cache)
     filters = {k: v for k, v in [("authors", authors), ("title", title), ("journal", journal),
-                                 ("kind", kind), ("section", section), ("year", year)] if v}
+                                 ("kind", kind), ("section", section), ("year", year),
+                                 ("doc_id", doc_id), ("path_prefix", path_prefix)]
+               if v is not None and v != ""}
     call = {"query": query, "depth": depth, "mode": mode,
             "kb_root": _root(kb_root), "filters": filters}
     # None 表示未传：不入请求，让引擎按 depth 取模式化缺省（top_k/snippet/rerank/related）
@@ -442,13 +445,16 @@ async def kb_rag(query: str, depth: str | None = None, top_k: int | None = None,
                  neighbors: bool | None = None, cache: str | None = None,
                  kb_root: str = "", authors: str = "", title: str = "",
                  journal: str = "", kind: str = "", section: str = "",
-                 year: str | int | None = None, format: str = "auto") -> str:
-    """在知识库中检索证据片段供直接作答：基于 evidence 回答，每个事实标注引用编号 [n]。depth 双模式：deep（默认）=深度检索，精排+引文链+关联文献全开，回答可跨文献综合论述（适合领域调研）；quick=快速检索，仅基于少量证据直接给答案、不展开。filters 用 authors/title/journal/kind/section/year（year 可用 ">=2020" 形式）做元数据预过滤；journal 由入库时自动抽取（PDF 元数据 / XMP / 引证行），老库可用引擎 `meta_fix` 按 DOI 回填，抓不到的为 NULL。引用写成可点击 markdown：[作者, 年份, 期刊](https://doi.org/DOI)；无 DOI 写成 [作者, 年份, 文件名]。资料不足明确说\"根据现有资料无法回答\"；多源冲突分别列出。答案末尾的补充建议按来源分三列（哪列为空就整列省略）：①「库内可查（循引文找到）」——citations 里标 [库内] 的文献，必须写出关系链"《被引文献》(作者, 年份) 被 [证据编号] 的引文 Ref n 引用，已在库内"；②「建议补库（循引文发现）」——citations 未命中条目，注明被 Ref n 引用、尚不在库内；③「相关文献」——related 列表（元数据相似）。每条推荐的理由必须写明属于哪种，引文关联的必须带关系链，不得混列。
+                 year: str | int | None = None, doc_id: int | None = None,
+                 path_prefix: str = "", format: str = "auto") -> str:
+    """在知识库中检索证据片段供直接作答：基于 evidence 回答，每个事实标注引用编号 [n]。depth 双模式：deep（默认）=深度检索，精排+引文链+关联文献全开，回答可跨文献综合论述（适合领域调研）；quick=快速检索，仅基于少量证据直接给答案、不展开。filters 用 authors/title/journal/kind/section/year（year 可用 ">=2020" 形式）做元数据预过滤，doc_id / path_prefix 做范围过滤（只看某一篇或某个文件夹）；journal 由入库时自动抽取（PDF 元数据 / XMP / 引证行），老库可用引擎 `meta_fix` 按 DOI 回填，抓不到的为 NULL。引用写成可点击 markdown：[作者, 年份, 期刊](https://doi.org/DOI)；无 DOI 写成 [作者, 年份, 文件名]。资料不足明确说\"根据现有资料无法回答\"；多源冲突分别列出。答案末尾的补充建议按来源分三列（哪列为空就整列省略）：①「库内可查（循引文找到）」——citations 里标 [库内] 的文献，必须写出关系链"《被引文献》(作者, 年份) 被 [证据编号] 的引文 Ref n 引用，已在库内"；②「建议补库（循引文发现）」——citations 未命中条目，注明被 Ref n 引用、尚不在库内；③「相关文献」——related 列表（元数据相似）。每条推荐的理由必须写明属于哪种，引文关联的必须带关系链，不得混列。
     format 展示形态（默认 auto）：auto=按宿主能力选（非 TTY → markdown）；markdown=现有格式，逐字不变；terminal=终端卡片（框线 + 按显示宽度折行；答案正文原样保留，证据折叠成脚注区「── 证据 ──」，引文/关联用二级分隔线）；json=结构化结果。宽度与色深见 kb_search。"""
     depth = _resolve_depth(depth, "deep")
     cache = _resolve_cache(cache)
     filters = {k: v for k, v in [("authors", authors), ("title", title), ("journal", journal),
-                                 ("kind", kind), ("section", section), ("year", year)] if v}
+                                 ("kind", kind), ("section", section), ("year", year),
+                                 ("doc_id", doc_id), ("path_prefix", path_prefix)]
+               if v is not None and v != ""}
     call = {"query": query, "depth": depth,
             "kb_root": _root(kb_root), "filters": filters}
     for key, val in [("top_k", top_k), ("rerank", rerank), ("related", related),
@@ -547,8 +553,14 @@ def _render_verify(resp):
 
 
 @_register
-async def kb_verify(claims: list[str], top_k: int = 3, kb_root: str = "") -> str:
-    """**写关键数字（温度/配比/时间/尺寸）之前先调用它**：把准备写进答案的每条 claim 逐条在库内核对，
+async def kb_verify(claims: list[str] | None = None, top_k: int = 3, kb_root: str = "",
+                    answer: str = "", depth: str = "section",
+                    refs: dict | None = None) -> str:
+    """**两种模式，二选一**：① 写关键数字前传 `claims` 逐条核对；② 交付后传 `answer` 审计整份
+    markdown（`depth` 默认 section，可选 block/doc；返回 checks / integrity / format / summary /
+    report_md；verdict=fail 的条目回原文重抄或降级为推断，改完再跑一次）。
+
+    **写关键数字（温度/配比/时间/尺寸）之前先调用它**：把准备写进答案的每条 claim 逐条在库内核对，
     确认这句话在原文里到底是实测/陈述还是**作者推断**。verdict：matched=原句支持（可当原文陈述引用，挂 DOI）；
     author_claim=命中句只是作者推断/预期（presumed / expected / suggests / 推测 / 推断），**不得当实测**；
     mismatch=同单位数值与 claim 不符（并列说明，不要取平均）；not_found=库内无此数（写「库内无数据」，不给数字）。
@@ -556,11 +568,21 @@ async def kb_verify(claims: list[str], top_k: int = 3, kb_root: str = "") -> str
     flags（三个可能值：[数值] 原句含数字+单位 / [推断性措辞] 原句自身含 presumed·expected·suggests·推测·推断 /
     [邻近句推断] 原句自身没有推断语但同窗口相邻句有 —— 后两者都不能当实测）与候选 matches。claim 请写成你**打算写的那句话**（含数值与措辞），
     只给一个数判定不准；claims 也可以是单个字符串。"""
-    payload = {
-        "claims": claims if isinstance(claims, list) else [claims],
-        "top_k": top_k,
-        "kb_root": _root(kb_root),
-    }
+    payload = {"kb_root": _root(kb_root)}
+    if answer and answer.strip():
+        payload["answer"] = answer
+        if claims:
+            payload["claims"] = claims
+        payload["depth"] = depth
+        if refs is not None:
+            payload["refs"] = refs
+        resp = await engine.call("verify", payload)
+        report = resp.get("report_md") if isinstance(resp, dict) else None
+        if isinstance(report, str) and report.strip():
+            return report
+        return json.dumps(resp, ensure_ascii=False, indent=2)
+    payload["claims"] = claims if isinstance(claims, list) else ([claims] if claims else [])
+    payload["top_k"] = top_k
     return _render_verify(await engine.call("verify", payload))
 
 

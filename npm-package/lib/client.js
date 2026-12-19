@@ -104,13 +104,7 @@ window.__ModuleLoader__.load({
       const slots = ctx.get("slots");
       if (slots === undefined) return;
 
-      // ── 聊天里的引用块样式（标题栏「字」按钮可开关）──────────────────────────
-      // 宿主的 markdown 渲染器不接受内联 HTML（bundle 里没有 rehype-raw / allowDangerousHtml），
-      // 所以"让聊天里的原文段落像论文引用"只能靠 CSS：一条窄规则，只碰 markdown 引用块。
-      // 开关写在 localStorage（刷新后保持），默认开；字体与 kb_engine.py 的 _ANS_TYPE.serif 同栈。
-      const FONT_PREF_KEY = "kb-rag.chatFont";
-      // 本插件注入到 document.head 的样式元素。卸载 / HMR 时由 ctx.effect 的清理函数一起拆掉，
-      // 否则实时替换插件后旧规则仍留在页面上。
+      // 本插件注入到 document.head 的样式元素（引用块卡片 + 进度条动画），卸载 / HMR 时由 ctx.effect 清理。
       const ownedStyleEls = new Set();
       function dropOwnedStyles() {
         ownedStyleEls.forEach(function (el) {
@@ -119,88 +113,50 @@ window.__ModuleLoader__.load({
         ownedStyleEls.clear();
         barCssReady = false;
       }
-      const CHAT_TYPE = {
-        quote: '"Times New Roman","Nimbus Roman",Georgia,"Songti SC","SimSun",serif',
-        quoteLh: "1.78",
-        // 引用块的「强调色卡片」（用户 2026-12-07 从五版里选了 D 版）：左侧强调色条 + 浅色底 + 编号徽章。
-        // 像代码块那样一眼划出边界，但保留论文排版、链接、上下标 —— 所以**不是**代码围栏。
-        // 颜色使用宿主 0.3+ 的主题 token（--dsw-alias-*），并用 color-mix 做半透明洗色；
-        // 紧跟一条硬编码 rgba 作为老主题/不支持 color-mix 时的兜底。
-        // 盒子属性带 !important：宿主的 .markdown blockquote 自带 padding / border-left，
-        // 选择器权重与本规则同级，只靠"后注入"才赢；盒子属性被宿主的类规则抢回去的概率更高。
-        card: "background:rgba(74,140,247,.055)!important;"
-          + "background:color-mix(in srgb,var(--dsw-alias-brand-primary,#4a8cf7) 6%,transparent)!important;"
-          + "border-left:4px solid var(--dsw-alias-brand-primary, #4a8cf7)!important;"
-          + "border-top:1px solid rgba(74,140,247,.16)!important;"
-          + "border-top:1px solid color-mix(in srgb,var(--dsw-alias-brand-primary,#4a8cf7) 16%,transparent)!important;"
-          + "border-right:1px solid rgba(74,140,247,.16)!important;"
-          + "border-right:1px solid color-mix(in srgb,var(--dsw-alias-brand-primary,#4a8cf7) 16%,transparent)!important;"
-          + "border-bottom:1px solid rgba(74,140,247,.16)!important;"
-          + "border-bottom:1px solid color-mix(in srgb,var(--dsw-alias-brand-primary,#4a8cf7) 16%,transparent)!important;"
-          + "border-radius:0 9px 9px 0!important;"
-          + "padding:9px 14px 10px 15px!important;margin:10px 0!important;",
-        // 编号徽章：首行的 `**[n]**` 在 DOM 里是 blockquote > p > strong:first-child —— 不需要模型
-        // 改写格式、也不需要额外的 DOM 标记。选择器落空时退化成普通加粗，不影响阅读。
-        badge: '[class*="_markdown"] blockquote>p:first-child>strong:first-child{'
-          + "display:inline-block;background:rgba(74,140,247,.13);"
-          + "background:color-mix(in srgb,var(--dsw-alias-brand-primary,#4a8cf7) 13%,transparent);"
-          + "color:var(--dsw-alias-brand-primary, #2f6fd0);border-radius:5px;padding:0 6px;margin-right:3px;"
-          + "font-family:system-ui,sans-serif;font-weight:700;font-size:.86em;line-height:1.6;"
-          + "vertical-align:1px}",
-      };
-      function readFontPref() {
+      // 固定蓝引用块卡片样式内置随包分发：新用户无需另装样式插件；没有开关、不读写 localStorage。
+      // 与 @local/quote-card 的 CSS 保持同一套取值；两边都装时同色重复注入无害。
+      const QUOTE_CARD_CSS = [
+        '[class*="_markdown"] blockquote{',
+        'font-family:"Times New Roman","Nimbus Roman",Georgia,"Songti SC","SimSun",serif!important;',
+        'line-height:1.78!important;',
+        'text-align:justify!important;',
+        'background:rgba(74,140,247,.055)!important;',
+        'border-left:4px solid #4a8cf7!important;',
+        'border-top:1px solid rgba(74,140,247,.16)!important;',
+        'border-right:1px solid rgba(74,140,247,.16)!important;',
+        'border-bottom:1px solid rgba(74,140,247,.16)!important;',
+        'border-radius:0 9px 9px 0!important;',
+        'padding:9px 14px 10px 15px!important;',
+        'margin:10px 0!important;',
+        '}',
+        '[class*="_markdown"] blockquote>p:first-child>strong:first-child{',
+        'display:inline-block;',
+        'background:rgba(74,140,247,.13);',
+        'color:#2f6fd0;',
+        'border-radius:5px;',
+        'padding:0 6px;',
+        'margin-right:3px;',
+        'font-family:system-ui,sans-serif;',
+        'font-weight:700;',
+        'font-size:.86em;',
+        'line-height:1.6;',
+        'vertical-align:1px;',
+        '}',
+      ].join("");
+      function applyQuoteCardCss() {
         try {
-          const v = window.localStorage.getItem(FONT_PREF_KEY);
-          return v === null ? true : v !== "off";
-        } catch (e) { return true; }
-      }
-      function writeFontPref(on) {
-        try { window.localStorage.setItem(FONT_PREF_KEY, on ? "on" : "off"); } catch (e) { /* 隐私模式：忽略 */ }
-      }
-      function applyFontCss(on) {
-        try {
-          let el = document.querySelector('style[data-kb-rag="type"]');
-          if (on !== true) {
-            if (el !== null) { el.remove(); ownedStyleEls.delete(el); }
-            return;
-          }
+          let el = document.querySelector('style[data-kb-rag="quote-card"]');
           if (el === null) {
             el = document.createElement("style");
-            el.setAttribute("data-kb-rag", "type");
-            document.head.appendChild(el);
+            el.setAttribute("data-kb-rag", "quote-card");
+            (document.head || document.documentElement).appendChild(el);
           }
-          ownedStyleEls.add(el);
-          el.textContent = '[class*="_markdown"] blockquote{font-family:' + CHAT_TYPE.quote
-            + ";line-height:" + CHAT_TYPE.quoteLh + ";text-align:justify;" + CHAT_TYPE.card + "}"
-            + CHAT_TYPE.badge;
-        } catch (e) { /* 非浏览器环境：忽略 */ }
-      }
-      // 标题栏开关：一个「字」按钮，点一下立刻切换（不必重载插件），选择记在 localStorage。
-      function FontToggle() {
-        const [on, setOn] = React.useState(readFontPref());
-        const title = on ? "引用块样式：论文体 + 浅底卡片（点击退回宿主默认）"
-                         : "引用块样式：宿主默认（点击换成论文体 + 浅底卡片）";
-        return React.createElement("button", {
-          type: "button", title: title, "aria-label": title,
-          onClick: function () {
-            const next = !on;
-            setOn(next);
-            writeFontPref(next);
-            applyFontCss(next);
-          },
-          style: {
-            fontFamily: CHAT_TYPE.quote, fontSize: 12, lineHeight: "18px", padding: "0 7px",
-            borderRadius: 6, cursor: "pointer",
-            border: "1px solid " + (on
-              ? "color-mix(in srgb,var(--dsw-alias-brand-primary,#4a9eff) 30%,transparent)"
-              : "var(--dsw-alias-border-l1, rgba(128,128,128,0.4))"),
-            background: on ? "color-mix(in srgb,var(--dsw-alias-brand-primary,#4a9eff) 9%,transparent)" : "transparent",
-            color: on ? "var(--dsw-alias-brand-primary, #4a9eff)" : "var(--dsw-alias-label-secondary, #999)",
-          },
-        }, "字");
+          el.textContent = QUOTE_CARD_CSS;
+          return el;
+        } catch (e) { return null; }
       }
       if (typeof ctx.effect === "function") ctx.effect(function () { return dropOwnedStyles; });
-      applyFontCss(readFontPref());
+      { const quoteCardEl = applyQuoteCardCss(); if (quoteCardEl) ownedStyleEls.add(quoteCardEl); }
 
       const accent = "var(--dsw-alias-brand-primary, #4a9eff)";
       const accentBorder = "color-mix(in srgb,var(--dsw-alias-brand-primary,#4a9eff) 30%,transparent)";
@@ -934,10 +890,6 @@ window.__ModuleLoader__.load({
       slots.inject("conversation.session.header.actions", () => slots.register(
         { name: "conversation.session.header.actions", id: "kb-rag-chip", order: 90, label: "kb" },
         (props) => React.createElement(KbChip, props),
-      ));
-      slots.inject("conversation.session.header.actions", () => slots.register(
-        { name: "conversation.session.header.actions", id: "kb-rag-font", order: 91, label: "font" },
-        () => React.createElement(FontToggle, null),
       ));
     }
 

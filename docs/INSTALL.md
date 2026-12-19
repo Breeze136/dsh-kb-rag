@@ -1,4 +1,4 @@
-# 安装 kb-rag 1.7.0
+# 安装 kb-rag 1.7.1
 
 > **一句话**：Windows 上把 [懒人版提示词](#1-懒人版推荐) 整段复制给 DSH，点几次「允许」，剩下的它自己做。
 > 不需要预装 Python、不需要命令行、不需要 Git、不需要管理员权限。
@@ -18,7 +18,7 @@
 DSH 会先告诉你它准备做什么，然后逐步执行；你只需要在它请求执行命令时点「允许」。
 
 ```text
-帮我在这台 Windows 上安装 kb-rag 1.7.0（DSH 的本地文献知识库插件）。你直接执行，不要让我手动复制命令；只有在需要管理员权限、要覆盖我已有的知识库、或找不到安装包时才停下来问我。每完成一步用一行中文报告结果，最后给一份验证清单。
+帮我在这台 Windows 上安装 kb-rag 1.7.1（DSH 的本地文献知识库插件）。你直接执行，不要让我手动复制命令；只有在需要管理员权限、要覆盖我已有的知识库、或找不到安装包时才停下来问我。每完成一步用一行中文报告结果，最后给一份验证清单。
 
 【0. 探测环境】
 1) 用 PowerShell 在 HKCU/HKLM 的 Uninstall 注册表项里找 DisplayName 含 "DeepSeek Harness" 的 InstallLocation；找不到就从正在运行的 DeepSeek Harness.exe 进程的 Path 取上一级目录。记作 $DSH。
@@ -38,11 +38,11 @@ DSH 会先告诉你它准备做什么，然后逐步执行；你只需要在它�
 把 venv python 的绝对路径写进 "$DSH_HOME\kb-rag\python.txt"（单行、UTF-8、不要 BOM）。目录不存在就创建。
 
 【3. 装插件】
-1) 当前 DSH 桌面 0.3.x 的正式入口是插件面板：**设置 → 插件 → 添加插件** → 输入 `dsh-kb-rag@1.7.0`（或项目地址 `https://github.com/Breeze136/dsh-kb-rag`）→ 安装。这一步需要我在界面点「安装」；你告诉我该填什么、什么时候重启。
-2) 如果你（当前 agent）有 `plugin_manager` 工具，也可以直接用它安装 npm 包 `dsh-kb-rag@1.7.0`，装完以返回结果为准。
-3) 只有存在外部 CLI 时才走命令行：`& $CLI plugin --profile desktop add dsh-kb-rag@1.7.0`（0.2.x 桌面）；如果 profile 不是 desktop，就选唯一那个 profile，或选原来就装了 dsh-kb-rag 的那个。不要对 0.3.x 的 desktop profile 跑这条命令。
-4) 如果面板、plugin_manager 与外部 CLI 都不可用：找桌面/下载目录里的 dsh-kb-rag-1.7.0.tgz，提示我在插件面板里选择本地包安装；两者都没有就停下，告诉我需要先发布 1.7.0 或提供 tgz。
-5) 安装完成后确认版本是 1.7.0：有外部 CLI 时执行 `& $CLI plugin --profile desktop why dsh-kb-rag`；没有就以面板的已安装版本为准。不要猜。
+1) 当前 DSH 桌面 0.3.x 的正式入口是插件面板：**设置 → 插件 → 添加插件** → 输入 `dsh-kb-rag@1.7.1`（或项目地址 `https://github.com/Breeze136/dsh-kb-rag`）→ 安装。这一步需要我在界面点「安装」；你告诉我该填什么、什么时候重启。
+2) 如果你（当前 agent）有 `plugin_manager` 工具，也可以直接用它安装 npm 包 `dsh-kb-rag@1.7.1`，装完以返回结果为准。
+3) 只有存在外部 CLI 时才走命令行：`& $CLI plugin --profile desktop add dsh-kb-rag@1.7.1`（0.2.x 桌面）；如果 profile 不是 desktop，就选唯一那个 profile，或选原来就装了 dsh-kb-rag 的那个。不要对 0.3.x 的 desktop profile 跑这条命令。
+4) 如果面板、plugin_manager 与外部 CLI 都不可用：找桌面/下载目录里的 dsh-kb-rag-1.7.1.tgz，提示我在插件面板里选择本地包安装；两者都没有就停下，告诉我需要先发布 1.7.1 或提供 tgz。
+5) 安装完成后确认版本是 1.7.1：有外部 CLI 时执行 `& $CLI plugin --profile desktop why dsh-kb-rag`；没有就以面板的已安装版本为准。不要猜。
 
 【4. 预下载模型（约 1.15 GiB，可断点续传）】
 1) 先做 3 秒探针：`curl.exe -I -m 3 https://huggingface.co`（Windows 10+ 自带；没有 curl 就用 `Invoke-WebRequest -UseBasicParsing -Method Head -TimeoutSec 3`，PowerShell 5.1 先 `[Net.ServicePointManager]::SecurityProtocol='Tls12'`）。不可达就设 $env:HF_ENDPOINT="https://hf-mirror.com" 和 $env:KB_HF_MIRROR_FIRST="1"；可达就不设，让引擎先直连、失败自动切镜像。
@@ -58,7 +58,7 @@ DSH 会先告诉你它准备做什么，然后逐步执行；你只需要在它�
 模型下载（第 4 步）不许跳过：失败先换 hf-mirror / KB_HF_MIRROR_FIRST=1 重试；仍未就绪就明确告诉我“模型未就绪 + 原因”，不要把没模型说成装好了。
 
 【6. 自检并收尾】
-1) 确认插件已安装 1.7.0（面板、plugin_manager 或可用的外部 CLI `why` 输出，三者按可用性择一）。
+1) 确认插件已安装 1.7.1（面板、plugin_manager 或可用的外部 CLI `why` 输出，三者按可用性择一）。
 2) venv python 能 import fitz/faiss/sentence_transformers/torch。
 3) "$DSH_HOME\kb-rag\python.txt" 指向存在的 venv python。
 4) 报告模型缓存目录与占用（默认 %USERPROFILE%\.cache\huggingface\hub）。
@@ -68,8 +68,8 @@ DSH 会先告诉你它准备做什么，然后逐步执行；你只需要在它�
 开始吧。
 ```
 
-> **安装包从哪来？** 1.7.0 发布后 `Invoke-RestMethod "https://registry.npmjs.org/dsh-kb-rag/1.7.0"` 会直接成功。
-> 发布前，维护者需要先执行 [§8](#8-维护者发布-170) 的发布步骤；或把 `dsh-kb-rag-1.7.0.tgz` 放到桌面，提示词会自动回退到 `file:` 安装。
+> **安装包从哪来？** 1.7.1 发布后 `Invoke-RestMethod "https://registry.npmjs.org/dsh-kb-rag/1.7.1"` 会直接成功。
+> 发布前，维护者需要先执行 [§8](#8-维护者发布-171) 的发布步骤；或把 `dsh-kb-rag-1.7.1.tgz` 放到桌面，提示词会自动回退到 `file:` 安装。
 > 只要提示词本身（方便单独复制/转发）：[INSTALL-PROMPT.md](INSTALL-PROMPT.md)。
 
 ### 无人值守（可选，批处理/远程装默认按这套走）
@@ -132,20 +132,20 @@ Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' |
 
 ### 3.2 装插件
 
-**DSH 桌面 0.3.x（当前支持的桌面路径）：** 设置 → 插件 → 添加插件 → 输入 `dsh-kb-rag@1.7.0`（或项目地址 `https://github.com/Breeze136/dsh-kb-rag`）→ 安装 **1.7.0** → 完全退出并重新打开 DSH → 新建会话。
+**DSH 桌面 0.3.x（当前支持的桌面路径）：** 设置 → 插件 → 添加插件 → 输入 `dsh-kb-rag@1.7.1`（或项目地址 `https://github.com/Breeze136/dsh-kb-rag`）→ 安装 **1.7.1** → 完全退出并重新打开 DSH → 新建会话。
 
 **旧版（0.2.x 且能找到外部 CLI）：**
 
 ```powershell
 $CLI = "$DSH\resources\runtime\cli\bin\dsh.cmd"
-& $CLI plugin --profile desktop add dsh-kb-rag@1.7.0
-& $CLI plugin --profile desktop why dsh-kb-rag     # 应显示 1.7.0
+& $CLI plugin --profile desktop add dsh-kb-rag@1.7.1
+& $CLI plugin --profile desktop why dsh-kb-rag     # 应显示 1.7.1
 ```
 
 `desktop` 是 DSH 桌面默认 profile；如果 profile 不是 desktop，把 `desktop` 换成 `~/.dsh/profiles` 下实际那个。
 
 > **pnpm 的 `minimumReleaseAge`**：pnpm 11 会拒绝“刚发布几分钟”的版本，表现为命令成功但装的还是旧版。
-> 遇到时在 `<profile>\pnpm-workspace.yaml` 的 `minimumReleaseAgeExclude` 里加一行 `dsh-kb-rag@1.7.0`，再重跑。
+> 遇到时在 `<profile>\pnpm-workspace.yaml` 的 `minimumReleaseAgeExclude` 里加一行 `dsh-kb-rag@1.7.1`，再重跑。
 > 装完一定核对版本（面板显示的版本 / `why dsh-kb-rag`），不要只看命令退出码。
 
 ### 3.3 Python 环境（没有系统 Python 也能装）
@@ -198,7 +198,7 @@ $env:KB_HF_MIRROR_FIRST = "1"
 ## 4. 第一次使用
 
 1. 把 PDF 放进一个目录（或直接用 Zotero）。
-2. 在会话里说：`把 D:\papers 入库`（模型会调 `kb_ingest`）。
+2. 在会话里说：`把 D:\your-papers 入库`（模型会调 `kb_ingest`）。
 3. 卡片上会出现实时进度条：`37% · 45/120 篇 · 3.4 篇/分 · 剩 22m`。
 4. 入库完成后直接提问；回答自带 `[n]` 引用块与文末参考文献，命中插图时会贴图。
 
@@ -210,7 +210,7 @@ $env:KB_HF_MIRROR_FIRST = "1"
 
 | 检查 | 命令 / 位置 | 期望 |
 |---|---|---|
-| 插件版本 | 插件面板，或旧版 CLI `why dsh-kb-rag` | `dsh-kb-rag@1.7.0` |
+| 插件版本 | 插件面板，或旧版 CLI `why dsh-kb-rag` | `dsh-kb-rag@1.7.1` |
 | 工具数 | 会话里 `/kb status` | `15 / 15` |
 | Python 依赖 | `& $PY -c "import fitz, faiss, sentence_transformers, torch"` | 无输出、退出码 0 |
 | 插件用对了解释器 | 看 `<DSH_HOME>\kb-rag\python.txt`，再在会话里 `kb_stats` | 与 venv 路径一致；`models.embed.ready=true` |
@@ -252,28 +252,28 @@ DSH 桌面 0.3+ 同样在插件面板里安装插件（§3.2）；下面是旧�
 python3 -m venv ~/.dsh/kb-rag/venv
 ~/.dsh/kb-rag/venv/bin/python -m pip install PyMuPDF numpy faiss-cpu sentence-transformers Pillow
 printf '%s\n' "$HOME/.dsh/kb-rag/venv/bin/python" > ~/.dsh/kb-rag/python.txt
-dsh plugin --profile desktop add dsh-kb-rag@1.7.0
+dsh plugin --profile desktop add dsh-kb-rag@1.7.1
 ```
 
 `scripts/install.sh` 封装了同样的流程，可 `bash scripts/install.sh --models`。没有 sudo 也能装（全部在用户目录）。
 
 ---
 
-## 8. 维护者：发布 1.7.0
+## 8. 维护者：发布 1.7.1
 
 发布前先跑完 `python tests/run.py`（全绿）与 `docs/INSTALL.md` 的两条路径。然后在**有 npm 登录态的终端**：
 
 ```bash
 cd npm-package
-npm version 1.7.0 --no-git-tag-version   # 只在还没改时用；正常由仓库清单统一改
+npm version 1.7.1 --no-git-tag-version   # 只在还没改时用；正常由仓库清单统一改
 npm publish --access public
-npm view dsh-kb-rag@1.7.0 version        # 确认 registry 可查
+npm view dsh-kb-rag@1.7.1 version        # 确认 registry 可查
 ```
 
 pnpm 11 的 `minimumReleaseAge` 会让“发布几分钟内”的安装解析到旧版；发布后等一会儿，或在用户 profile 的
-`pnpm-workspace.yaml` 里加 `dsh-kb-rag@1.7.0` 到 `minimumReleaseAgeExclude`。
+`pnpm-workspace.yaml` 里加 `dsh-kb-rag@1.7.1` 到 `minimumReleaseAgeExclude`。
 
-想要离线分发，先 `npm pack` 得到 `dsh-kb-rag-1.7.0.tgz`：DSH 桌面 0.3+ 在 **设置 → 插件 → 添加插件**
+想要离线分发，先 `npm pack` 得到 `dsh-kb-rag-1.7.1.tgz`：DSH 桌面 0.3+ 在 **设置 → 插件 → 添加插件**
 里选择本地包安装；旧版（0.2.x 外部 CLI）才用 `& $CLI plugin --profile desktop add file:<tgz>`。
 
 ---
@@ -296,8 +296,8 @@ pnpm 11 的 `minimumReleaseAge` 会让“发布几分钟内”的安装解析到
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| `npm view dsh-kb-rag@1.7.0` 404 | 还没发布 | 用 `dsh-kb-rag-1.7.0.tgz` 走 `file:` 安装，或先按 §8 发布 |
-| `plugin add` 成功但 `why` 还是 1.6.8 | pnpm `minimumReleaseAge` 拦了新版本 | profile 的 `pnpm-workspace.yaml` 加 `minimumReleaseAgeExclude: [dsh-kb-rag@1.7.0]`，重跑 |
+| `npm view dsh-kb-rag@1.7.1` 404 | 还没发布 | 用 `dsh-kb-rag-1.7.1.tgz` 走 `file:` 安装，或先按 §8 发布 |
+| `plugin add` 成功但 `why` 还是 1.6.8 | pnpm `minimumReleaseAge` 拦了新版本 | profile 的 `pnpm-workspace.yaml` 加 `minimumReleaseAgeExclude: [dsh-kb-rag@1.7.1]`，重跑 |
 | 会话里工具没出现 | 装完没重启，或装错 profile | 完全退出 DSH 重开；`why dsh-kb-rag` 看 profile 是否一致 |
 | `kb_rag` 报缺 Python 依赖 | 没用 `python.txt` 指向的 venv，或 venv 没装全 | 删 `python.txt` 重跑安装器；或 `& $PY -m pip install ...` |
 | 模型下载卡在 0% | 直连 huggingface.co 在墙外 | 设 `HF_ENDPOINT=https://hf-mirror.com`、`KB_HF_MIRROR_FIRST=1` 后重试 |
@@ -319,11 +319,11 @@ pnpm 11 的 `minimumReleaseAge` 会让“发布几分钟内”的安装解析到
 
 ## 11. English TL;DR
 
-**Recommended (Windows, no terminal):** paste the prompt in [§1](#1-懒人版推荐) into a DSH conversation and approve the commands. It locates the DSH desktop runtime, creates a private venv at `%USERPROFILE%\.dsh\kb-rag\venv`, installs `PyMuPDF numpy faiss-cpu sentence-transformers Pillow`, writes `python.txt`, prepares both BGE models (mirror fallback included), and on DSH desktop 0.3+ tells you to add `dsh-kb-rag@1.7.0` from **Settings → Plugins → Add plugin** (the `desktop` profile is owned by the app).
+**Recommended (Windows, no terminal):** paste the prompt in [§1](#1-懒人版推荐) into a DSH conversation and approve the commands. It locates the DSH desktop runtime, creates a private venv at `%USERPROFILE%\.dsh\kb-rag\venv`, installs `PyMuPDF numpy faiss-cpu sentence-transformers Pillow`, writes `python.txt`, prepares both BGE models (mirror fallback included), and on DSH desktop 0.3+ tells you to add `dsh-kb-rag@1.7.1` from **Settings → Plugins → Add plugin** (the `desktop` profile is owned by the app).
 
 **Manual:**
 
-DSH desktop 0.3+: **Settings → Plugins → Add plugin**, enter `dsh-kb-rag@1.7.0`; then follow §3.3–§3.5 for the venv, `python.txt` and models. Only an older 0.2.x desktop with its bundled CLI uses `& $CLI plugin --profile desktop add dsh-kb-rag@1.7.0`.
+DSH desktop 0.3+: **Settings → Plugins → Add plugin**, enter `dsh-kb-rag@1.7.1`; then follow §3.3–§3.5 for the venv, `python.txt` and models. Only an older 0.2.x desktop with its bundled CLI uses `& $CLI plugin --profile desktop add dsh-kb-rag@1.7.1`.
 
 Requires DSH desktop 0.2.1+; no admin rights, no system Python, no Git. Search and embedding stay local. Uninstall by removing the plugin and `%USERPROFILE%\.dsh\kb-rag`.
 

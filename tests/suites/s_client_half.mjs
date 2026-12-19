@@ -41,11 +41,9 @@ function battery(label, mod) {
   rep.check(label + '：注册 4 个工具卡片（rag / search / ingest / zotero）',
     toolviews.length === 4 && ['kb_rag', 'kb_search', 'kb_ingest', 'kb_zotero'].every((k) => tvKeys.includes(k)),
     tvKeys.join(','));
-  // 会话栏注册两个东西：kb 状态胶囊 + 引用块字体开关（「字」按钮）
-  rep.check(label + '：注册会话栏指示条 kb-rag-chip 与字体开关 kb-rag-font',
-    headers.length === 2
-      && headers.some((h) => h.spec.id === 'kb-rag-chip')
-      && headers.some((h) => h.spec.id === 'kb-rag-font'));
+  // 会话栏只注册 kb 状态胶囊；聊天引用块样式与开关由独立客户端插件负责，kb-rag 不再注册「字」按钮。
+  rep.check(label + '：会话栏只注册 kb-rag-chip，不注册字体开关 kb-rag-font',
+    headers.length === 1 && headers[0].spec.id === 'kb-rag-chip');
 
   const card = toolviews.find((r) => r.spec.key === 'kb_search').comp;
   const structured = JSON.stringify(card({ block: { type: 'tool-result', isError: false, meta: {
@@ -179,7 +177,7 @@ if (sameVersion) {
 const npmClientSource = readFileSync(join(REPO, 'npm-package', 'lib', 'client.js'), 'utf8');
 rep.check('npm 客户端不再使用 0.2 的 --ds-color-* token',
   !/--ds-color-/.test(npmClientSource) && /--dsw-alias-brand-primary/.test(npmClientSource));
-rep.check('Markdown 选择器兼容 0.3 的 <hash>_markdown 类名',
+rep.check('内置固定蓝卡片的 Markdown 选择器兼容 0.3 的 <hash>_markdown 类名',
   /\[class\*="_markdown"\]/.test(npmClientSource) && !/_markdown_/.test(npmClientSource));
 
 // 两半的实现要一致（同一份渲染逻辑，只有模块形态/引号风格不同）——

@@ -224,6 +224,16 @@ def run(ctx):
     # —— 隐私约定（AGENTS.md）：tracked 文件里不得出现本机路径 ——
     tracked = subprocess.run(["git", "-C", str(REPO), "ls-files"], capture_output=True, text=True,
                              encoding="utf-8", errors="replace").stdout.split()
+    generated_tracked = [
+        rel for rel in tracked
+        if rel == "npm-package/kb_engine.py"
+        or rel in ("npm-package/requirements.txt", "npm-package/requirements-paper.txt",
+                   "npm-package/install.cmd", "npm-package/install-codex.cmd")
+        or (rel.startswith("npm-package/scripts/") and rel != "npm-package/scripts/sync-agents.mjs")
+        or rel.startswith("npm-package/agents/") or rel.startswith("npm-package/mcp-server/")
+    ]
+    ctx.check("npm 包生成物不再 tracked（只留真源，prepack/测试前置生成）",
+              not generated_tracked, "；".join(generated_tracked[:6]))
     bad = []
     pat = re.compile(r"C:\\+Users\\+[A-Za-z0-9_.\-]+|/home/[A-Za-z0-9_.\-]+|/Users/[A-Za-z0-9_.\-]+")
     for rel in tracked:

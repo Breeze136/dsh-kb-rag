@@ -700,7 +700,7 @@ elif [ "$PROFILE" = "desktop" ]; then
   # DSH 桌面的 desktop profile 由 Electron 应用独占管理，外部 dsh CLI 会报
   # "managed exclusively by the Electron application"；插件必须从面板安装。
   warn "DSH 桌面插件需在应用内安装（desktop profile 不允许外部 CLI 修改）"
-  info "请打开 DSH：设置 → 插件 → 添加插件 → 输入 dsh-kb-rag@1.7.0（或项目地址 https://github.com/Breeze136/dsh-kb-rag）→ 安装 → 完全退出并重开 DSH。"
+info "请打开 DSH：设置 → 插件 → 添加插件 → 输入 dsh-kb-rag@1.7.1（或项目地址 https://github.com/Breeze136/dsh-kb-rag）→ 安装 → 完全退出并重开 DSH。"
   step_skip "DSH 插件安装" core "desktop profile 由 DSH 桌面独占管理，需在 设置 → 插件 → 添加插件 中安装"
 elif [ -z "$DSH_BIN" ]; then
   warn "跳过插件安装（无 dsh CLI）"

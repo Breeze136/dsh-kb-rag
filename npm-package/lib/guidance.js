@@ -193,6 +193,9 @@ export const VERIFY_FIRST = [
   '· `author_claim` 原文只是推断 → 答案里必须降级为「作者推断/预期」，不得当实测；',
   '· `mismatch` 同单位数值不符 → 写「库内数值不一致」并列出候选值与来源；',
   '· `not_found` 库内无此数 → 写「库内无数据」，不要给出该数字。',
+  '· **答案写完后（尤其引用块/数字多）交付前再调 `kb_verify({answer: "<刚生成的 markdown>", depth: "section"})`**：',
+  '  按引用块查参考文献 → 只在对应篇内回读原句 → 看 `summary.verdict` / `report_md`；',
+  '  fail 的条目回原文重抄或降级为推断，改完再跑一次；`answer` 与 `claims` 互斥。',
 ].join('\n');
 
 /** 4. 详细档回答口径：deep / detail=true 必须带原文引用（描述层先讲清要求）。 */
@@ -715,19 +718,15 @@ export const POLICIES = [
     seat: 'description',
     tools: ['kb_fetch', 'kb_search'],
     when: () => true,
-    text: () => '技能路由（若安装器已把 14 份技能写入 <DSH_HOME>/skills）：批量下载/补库 >=3 篇先用 kb_queue add 投递（细则 skill kb-download-worker；kb_queue 仅 DSH 面可用）；'
+    text: () => '技能路由（kb-rag 随包提供 15 份技能，插件装载后即可用）：批量下载/补库 >=3 篇先用 kb_queue add 投递（细则 skill kb-download-worker；kb_queue 仅 DSH 面可用）；'
       + '下载屡次失败看 skill kb-fetch-browser / kb-fetch-manual-curation；'
       + '该不该用 deep 看 skill kb-depth-router；要交付带引用的答案看 skill kb-answer-quality。'
-      + '拿不准先读 skills/00-index.md。',
+      + '拿不准先调用 skill 工具加载 00-index。',
     doc: '把"什么时候该用哪个技能"写进工具描述，解决技能默认不被调用',
   },
-  {
-    id: 'skills-present',
-    seat: 'session',
-    throttle: { once: true },
-    text: () => '若安装器已把 kb-rag 技能装进 <DSH_HOME>/skills（00-index 是路由表）：涉及下载协议 / 引用契约 / 排障时，先 skill(00-index) 再动手；没装就按工具描述里的纪律执行。',
-    doc: '每个会话提一次"技能目录存在"，解决新用户不知道有技能',
-  },
+  // 原来的 skills-present（seat=session）没有接入点：sessionNotes 从未被宿主调用，
+  // 新用户根本收不到。现在由 index.js 的 systemPrompt.section 常驻注入首轮技能路由，
+  // 文案与开关在 lib/bundled-skills.js；不要再把技能首轮引导放回 session 规则。
 ];
 
 // ---------------------------------------------------------------- 三个注入点

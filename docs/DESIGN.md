@@ -58,7 +58,7 @@ figures(id, doc_id→docs, page, idx, path, w, h, bytes, label, caption, created
 ## 5. 检索流水线（search/rag 命令）
 
 ```
-query → filters SQL 预过滤（authors/title/journal/kind/section/year）+ 恒加 c.weight > 0（排除 References）
+query → filters SQL 预过滤（authors/title/journal/kind/section/year/doc_id/path_prefix）+ 恒加 c.weight > 0（排除 References）
       → 双路召回:
         关键词: extract_terms（CJK 短语+二元组；ASCII 词干）→ 内存 BM25(k1=1.2,b=0.75)
         向量:  bge-small 归一化查询向量 → FAISS IndexFlatIP 余弦 Top-20×
@@ -77,7 +77,7 @@ query → filters SQL 预过滤（authors/title/journal/kind/section/year）+ �
 - 查询缓存：key = sha1(query,filters,top_k,snippet,mode,rerank_flag,reranker名,related_flag,related_k)，命中零重算；任何入库变更整体失效（`DELETE FROM cache`）
 - 降级链：向量缺失→纯关键词；精排失败→融合序直接输出；Cross-Encoder 不可用→`bge-large-en-v1.5` 双塔余弦重排
 - 语言提示：查询含 CJK 且库内中文占比 < 10% 时，响应附加 `lang_note`（说明 BM25 关键词路基本空转、命中主要由向量侧跨语言匹配决定）。**引擎不改写、不翻译查询**：归一化由调用方模型负责，工具描述要求查询写成 3–12 词的英文术语串「材料/体系 + 方法/工艺 + 性质/表征」，限定条件（年份/期刊/作者）放进 `filters`，需要中文文献时再用原话另发一条
-- 预过滤字段：authors/title/journal/kind/section/year 直接映射到 `docs` 对应列。`journal` 由入库时抽取（PDF `/Subject` 的「刊名, doi:…」、XMP `prism:publicationName`、首页引证行；见 §4），老库用 `meta_fix`（Crossref 按 DOI 反查）回填；仍为 `NULL` 的条目 `filters.journal` 会漏掉，那一类用 authors/year/title/section
+- 预过滤字段：authors/title/journal/kind/section/year 映射到 `docs` 对应列；`doc_id` 是 `docs.id` 等值过滤，`path_prefix` 按 `docs.path` 的目录/文件前缀匹配（不误伤 `sub` 与 `sub2` 这类兄弟目录）。`journal` 由入库时抽取（PDF `/Subject` 的「刊名, doi:…」、XMP `prism:publicationName`、首页引证行；见 §4），老库用 `meta_fix`（Crossref 按 DOI 反查）回填；仍为 `NULL` 的条目 `filters.journal` 会漏掉，那一类用 authors/year/title/section
 
 ## 6. 嵌入与精排模型
 
@@ -257,4 +257,3 @@ PDF 页面 → 裁出图形区域 → 落盘 <库根>/figures/<doc_id>/p012-f1.p
 - `clear`：删 `figures` 行与 `figures/<doc_id>/*` 文件，响应带 `cleared_figures`（空目录保留）；
 - `dedup`：删掉被去重文档的图行与图目录——否则 `figures/` 会永久累积已删文献的图；
 - `kb_stats.figures` = `{files, docs, dir}`，只统计索引与磁盘、不触发抽取；`files: 0` 表示还没跑过 `figures`。
-

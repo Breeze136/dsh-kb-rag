@@ -21,16 +21,11 @@ that, search and ingest work offline.
 > DOI and citation provenance, plus real figures. Good for “chat with my PDFs privately”, “Zotero AI
 > search”, “paper Q&A with citations” and “MCP server for papers”.
 
-> **Latest version 1.7.0.** `1.7.0` is the first release since `1.6.8`; the work in between was
-> developed as four internal batches and ships here in one step. If `npm latest` still shows 1.6.8
-> right after the release, install the explicit version — pnpm's `minimumReleaseAge` can silently
-> resolve an unpinned install to the previous release.
->
-> **New in 1.7.0:** `kb_library` turns the library into a field-organised folder tree; the installer
-> writes **15 skill entries** into `<DSH_HOME>/skills` (14 single files plus the `kb-paper/` directory;
-> a file you edited locally is kept unless you force it); and `kb_fetch` returns a structured `browser_channel`
-> (`not_started` / `disabled` / `failed` / `skipped_budget` / `ok`) so a slow browser fallback
-> reports what actually happened instead of collapsing into one vague error.
+> **Latest version 1.7.1.** This patch adds an opt-in local call log (`KB_CALL_LOG=1`; queries and
+> arguments are not recorded), stale-task detection and `budget_s` pass-through for the download
+> queue, `mcp<2` vendoring for the npm adapters, and scoped retrieval through `filters.doc_id` /
+> `filters.path_prefix`. Install the explicit version when using a package manager with a minimum
+> release age, so it cannot silently resolve to an older release.
 
 ---
 
@@ -69,9 +64,6 @@ figure again — in a few hundred PDFs — and proving it. kb-rag is built aroun
   slide without screenshots or context tokens.
 - **Reviewer response** — find supporting or contradicting passages with page numbers, or generate a
   self-contained HTML report with sources.
-- **Lab handover** — the shared PDF folder becomes one queryable library; duplicates are skipped and
-  bad files are recorded instead of stopping the batch.
-
 ---
 
 ## How it works
@@ -120,10 +112,12 @@ MCP server and the per-host adapters are thin faces over it.
 
 ## Install
 
-**DSH desktop (recommended).** Open **Settings → Plugins → Add plugin**, enter `dsh-kb-rag@1.7.0`
-(or the project address `https://github.com/Breeze136/dsh-kb-rag`), install **1.7.0**, restart DSH,
-start a new conversation. The desktop app must be 0.2.1 or newer (0.3.0-rc.2 tested). This route
-installs the plugin only — the skills come with the installer described next.
+**DSH desktop (recommended).** Open **Settings → Plugins → Add plugin**, enter `dsh-kb-rag@1.7.1`
+(or the project address `https://github.com/Breeze136/dsh-kb-rag`), install **1.7.1**, restart DSH,
+start a new conversation. The desktop app must be 0.2.1 or newer (0.3.0-rc.2 tested). The plugin
+registers its bundled skills automatically, so the assistant can call them in the first session.
+The one-paste installer below is still the way to prepare the Python environment and models; it
+also writes an editable copy of the skills into `<DSH_HOME>/skills`.
 
 **One paste.** Hand the prompt in
 [docs/INSTALL.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/INSTALL.md) to DSH. It
@@ -136,7 +130,7 @@ by the app). It verifies the result and reports what it skipped. It also writes 
 **CLI (legacy web/headless profile).**
 
 ```bash
-dsh plugin --profile web add dsh-kb-rag@1.7.0
+dsh plugin --profile web add dsh-kb-rag@1.7.1
 ```
 
 **Optional: kb-paper pipeline deps.** If you use the kb-paper (evidence → argument → draft → Word)
@@ -159,7 +153,12 @@ The adapter installs the native plugin manifest, the MCP server and eight skills
 smoke test that asserts 14 tools. Details:
 [docs/CODEX.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/CODEX.md).
 
-**Already on 1.6.8?** Uninstall the old entry, restart DSH, install 1.7.0. The library auto-migrates
+**Local call log (opt-in).** With `KB_CALL_LOG=1`, the engine appends one compact CSV row per
+top-level command (~25 B: completion time, origin, command, status, duration) under the user's
+local log directory. Off by default; queries, arguments and document content are never stored.
+See [docs/TECHNICAL.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/TECHNICAL.md) §9.7.
+
+**Already on 1.6.8?** Uninstall the old entry, restart DSH, install 1.7.1. The library auto-migrates
 v4 → v6 (additive only: `figures` in v5, one more additive step in v6); no re-ingest is needed. Figures for already-indexed papers
 arrive through `kb_figures({all: true})` or the next ingest.
 
@@ -190,9 +189,9 @@ install needs the network; after the models are downloaded, retrieval works offl
 | `kb_status` | Poll a background job: progress while `running`, totals when `done` |
 | `kb_zotero` | Migrate a local Zotero library, including PDF attachments |
 | `kb_queue` | Background download queue (DSH only): `add` returns immediately, `run` drains a batch and optionally ingests it, `status` shows counts — keeps a long download off the main turn |
-| `kb_search` | Hybrid retrieval returning passages with title, authors, year, journal, DOI, section, page and figures |
+| `kb_search` | Hybrid retrieval returning passages with title, authors, year, journal, DOI, section, page, figures and `doc_id`/`seq`; `filters.doc_id` or `filters.path_prefix` scopes a single paper or folder |
 | `kb_rag` | Evidence-based answering with numbered citations; optional HTML answer page |
-| `kb_verify` | Check claims: `matched` / `author_claim` / `mismatch` / `not_found`, with the deciding sentence |
+| `kb_verify` | Check claims before writing (`matched` / `author_claim` / `mismatch` / `not_found`, with the deciding sentence), or audit a finished answer with `answer` + `depth` (`block` / `section` / `doc`) |
 | `kb_figures` | Fetch or backfill a document's figures; each item carries a ready `md` line |
 | `kb_scope` | Query scope, strict mode and retrieval depth (DSH) |
 | `kb_library` | Organise the library's PDFs into a field/subfield folder tree (`<target>/<field>/<subfield>/Author Year - Title.pdf`) plus a searchable `catalog.html`, an Excel-friendly `index.csv` and a `README.md`. Hard links by default, so no extra space; `action=plan` previews and `stats` shows the field distribution. Classification is offline (metadata + body keywords); anything it cannot decide goes to `00-uncategorized` |

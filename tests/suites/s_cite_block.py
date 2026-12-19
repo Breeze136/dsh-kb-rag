@@ -488,18 +488,17 @@ def run(ctx):
     npm_cli = (REPO / "npm-package" / "lib" / "client.js").read_text(encoding="utf-8")
     for label, text in (("动态 client.js", dyn_cli), ("静态 client.js", npm_cli)):
         ctx.check("%s：卡片标题写「访问 N 篇」" % label, "kb-rag 访问文献" in text)
-        ctx.check("%s：给聊天引用块注入论文正文栈（窄规则，可在标题栏开关）" % label,
-                  ('[class*="_markdown"] blockquote' in text
-                   or '[class*="_markdown_"] blockquote' in text)
-                  and "Times New Roman" in text
-                  and "FONT_PREF_KEY" in text and "applyFontCss" in text
-                  and "FontToggle" in text)
-        ctx.check("%s：引用块带强调色卡片（D 版：色条+浅底+编号徽章，半透明值兼容深浅主题）" % label,
-                  "CHAT_TYPE.card" in text and "rgba(74,140,247,.055)" in text
-                  and "border-radius:0 9px 9px 0" in text
-                  and "CHAT_TYPE.badge" in text
+        ctx.check("%s：始终内置固定蓝引用块卡片，且没有「字」开关/localStorage" % label,
+                  "QUOTE_CARD_CSS" in text and "applyQuoteCardCss" in text
+                  and '[class*="_markdown"] blockquote{' in text
+                  and "rgba(74,140,247,.055)!important" in text
+                  and "border-left:4px solid #4a8cf7!important" in text
+                  and "border-radius:0 9px 9px 0!important" in text
                   and "blockquote>p:first-child>strong:first-child" in text
-                  and "text-align:justify;\" + CHAT_TYPE.card" in text)
+                  and all(bad not in text for bad in (
+                      "FONT_PREF_KEY", "FontToggle", "applyFontCss", "kb-rag-font",
+                      "kb-rag.chatFont", "localStorage.getItem", "localStorage.setItem",
+                      'data-kb-rag="type"')))
         ctx.check("%s：卡片显示检索词与库规模" % label,
                   "structured.query" in text and "structured.library_docs" in text)
     ctx.check("MCP 文本元信息带库规模", "库内 %d 篇" in (REPO / "mcp-server" / "engine_client.py")

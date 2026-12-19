@@ -123,7 +123,7 @@ marketplace/
     └── kb_engine.py                           # 引擎随插件走，不依赖 npm 包是否还在
 ```
 
-`codex plugin add` 会把这个目录拷到 `~/.codex/plugins/cache/dsh-kb-rag/kb-rag/1.7.0/` 并在
+`codex plugin add` 会把这个目录拷到 `~/.codex/plugins/cache/dsh-kb-rag/kb-rag/1.7.1/` 并在
 `~/.codex/config.toml` 自动写两条：
 
 ```toml
@@ -143,7 +143,7 @@ enabled = true
 ## 3. 验证
 
 ```bash
-codex plugin list | grep kb-rag      # kb-rag@dsh-kb-rag  installed, enabled  1.7.0
+codex plugin list | grep kb-rag      # kb-rag@dsh-kb-rag  installed, enabled  1.7.1
 codex mcp list | grep kb-rag         # 能看到 kb-rag，Status=enabled，Env 里有 KB_MCP_FORMAT/KB_RAG_ROOT
 npx dsh-kb-rag install --agent codex --doctor
 ```

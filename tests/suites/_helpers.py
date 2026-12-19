@@ -24,13 +24,15 @@ def load_engine(name="kbe_under_test"):
 class Engine:
     """走引擎的 serve 协议（每行一个 JSON 请求/响应），与插件真实用法一致。"""
 
-    def __init__(self, env_extra=None):
+    def __init__(self, env_extra=None, argv_extra=None, cwd=None):
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
         if env_extra:
             env.update(env_extra)
-        self.p = subprocess.Popen([sys.executable, str(ENGINE), "serve"], stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+        argv = [sys.executable, str(ENGINE), "serve"] + list(argv_extra or [])
+        self.p = subprocess.Popen(argv, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+                                  cwd=str(cwd) if cwd is not None else None)
 
     def call(self, command, payload=None):
         self.p.stdin.write((json.dumps({"id": 1, "command": command,

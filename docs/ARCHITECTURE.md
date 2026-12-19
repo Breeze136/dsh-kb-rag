@@ -1,4 +1,4 @@
-# kb-rag 1.7.0 · 项目框架与代码图
+# kb-rag 1.7.1 · 项目框架与代码图
 
 > 一句话：**一套 Python 引擎 + 三种交付面（DSH 插件 / MCP server / 各宿主适配器）+ 一个 SQLite 库 + 两个本地模型**。
 > 所有检索、嵌入、精排都在本机完成；插件层只负责「把工具暴露给模型、把结果渲染给人看」。
@@ -54,7 +54,8 @@
 | **引擎层** | `kb_engine.py` | 解析、切块、元数据、嵌入、检索、精排、引文链、图、HTML、入库/维护 | 不关心宿主是谁，不依赖 DSH API |
 | **存储层** | `.kb/kb.sqlite` + 文件侧车 + HF 缓存 | 单一事实源；库目录可整体搬家 | —— |
 
-**一条硬边界**：`kb_engine.py` 在仓库根与 `npm-package/kb_engine.py` 各一份，**逐字节一致**（`s_static` 会比对哈希）。
+**一条硬边界**：`kb_engine.py` 只在仓库根维护一份真源；`npm-package/kb_engine.py` 是 prepack/测试前置生成的副本（ignored），
+生成后与真源**逐字节一致**（`s_static` 会校验）。
 插件不内联检索逻辑，MCP 也不另写一套；三种交付面共用同一个引擎。
 
 ---
@@ -76,13 +77,13 @@ kb-rag/
 │
 ├─ plugin/                          ★ DSH **dynamic** 插件（函数体，粘贴式部署）
 │   ├─ host.js                      # 15 工具、/kb 命令、会话状态、jobs、进度桥、fs
-│   └─ client.js                    # 工具卡片、进度条、失败态、字体开关
+│   └─ client.js                    # 工具卡片、进度条、失败态、固定蓝引用块卡片（无开关）
 │
-├─ npm-package/                     ★ 发布的 dsh-kb-rag@1.7.0（static 插件）
+├─ npm-package/                     ★ 发布的 dsh-kb-rag@1.7.1（static 插件）
 │   ├─ lib/index.js                 # 静态宿主半边（与 plugin/host.js 同构）
 │   ├─ lib/client.js                # 静态客户端半边
 │   ├─ lib/guidance.js              # 提示层规则源（description/result/session）
-│   ├─ kb_engine.py                 # 引擎副本（逐字节）
+│   ├─ kb_engine.py                 # 生成物：prepack 从仓库根引擎复制
 │   ├─ mcp-server/ agents/ scripts/ # prepack 同步的生成物
 │   └─ package.json                 # dsh.bundle + dsh.client
 │
@@ -129,7 +130,7 @@ install.cmd / npx dsh-kb-rag-install / 懒人提示词
    ├─ 定位 Python：KB_PYTHON → PATH → DSH 自带 runtime
    ├─ 建 venv：<DSH_HOME>\kb-rag\venv（旧 %LOCALAPPDATA%\kb-rag\python 可复用）
    ├─ pip 装依赖（失败换镜像）→ 写 <DSH_HOME>\kb-rag\python.txt
-   ├─ 插件安装：0.3.x 桌面 → 设置 → 插件 → 添加插件；0.2.x CLI → dsh plugin --profile desktop add dsh-kb-rag@1.7.0
+   ├─ 插件安装：0.3.x 桌面 → 设置 → 插件 → 添加插件；0.2.x CLI → dsh plugin --profile desktop add dsh-kb-rag@1.7.1
    └─ 预下载模型（embed + rerank）→ 校验 ready
           │
           ├─ MUST（模型）：不许跳；直连→镜像→直连；失败 exit 1
@@ -227,6 +228,8 @@ meta(key, value)                  # schema_version / parser rev / embed dim / st
 
 **文件侧车**：`.kb/figures/`（裁出的图）、`.kb/answers/`（HTML 答案页）、`.kb-jobs/`（异步任务）、`.kb-rag/state.json`（会话默认值）、`downloads/manifest.json`（PDF 落盘索引）。
 
+**可选本地调用日志**（`KB_CALL_LOG=1`）：位于用户级目录，不在库内、不写 SQLite；记录顶层引擎命令的时间/来源/命令/状态/耗时，按工作区与库根匿名分组，单文件 64 KiB、保留 1 个 `.1.csv`。见 [TECHNICAL.md](TECHNICAL.md) §9.7。
+
 ---
 
 ## 6. 15 个工具 → 引擎命令
@@ -265,7 +268,7 @@ plugin/host.js 的镜像块（逐字一致，s_static / --check 看守）
 ```
 
 渲染分三面：
-- **DSH 客户端** `client.js`：工具卡片、进度条、失败态、字体开关。
+- **DSH 客户端** `client.js`：工具卡片、进度条、失败态，以及内置的固定蓝聊天引用块卡片样式（无开关、不读写 localStorage）。
 - **MCP 终端** `render_terminal.py`：无 markdown 宿主的框线卡片。
 - **答案页** 引擎模板：自包含 HTML（无模型二次调用）。
 
@@ -285,7 +288,7 @@ tests/run.py
 ```
 
 关键不变量：
-- `kb_engine.py` 与 `npm-package/kb_engine.py` 逐字节一致。
+- `npm-package/` 下的引擎与脚本副本由真源生成且 ignored；生成后与真源逐字节一致。
 - 两半（`plugin/*` 与 `npm-package/lib/*`）的 15 工具 schema/描述/呈现器逐字段一致。
 - 提示镜像不漂移；版本五处一致；测试不改仓库、不碰真实库。
 

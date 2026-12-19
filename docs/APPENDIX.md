@@ -29,7 +29,7 @@ retrieval implementation to drift.
 | `kb_ingest` | Parse, chunk and embed PDFs, folders or Zotero exports |
 | `kb_status` | Poll a background ingest job |
 | `kb_zotero` | Migrate a Zotero library (PDF attachments; missing files are skipped) |
-| `kb_search` | Hybrid search with filters (authors / year / journal / section / title) |
+| `kb_search` | Hybrid search with filters (authors / year / journal / section / title / kind / doc_id / path_prefix) |
 | `kb_rag` | Answer a question from the library, with a numbered reference block |
 | `kb_verify` | Check one claim against the library; four verdicts |
 | `kb_figures` | Return cropped figures with captions; backfill an old library |
@@ -48,7 +48,7 @@ The MCP surface is the same minus `kb_queue` / `kb_scope`, plus `kb_mcp_status` 
 
 ## Install details
 
-**DSH desktop (recommended).** Settings → Plugins → Add plugin → enter `dsh-kb-rag@1.7.0` (or the project URL) → install **1.7.0**; the session
+**DSH desktop (recommended).** Settings → Plugins → Add plugin → enter `dsh-kb-rag@1.7.1` (or the project URL) → install **1.7.1**; the session
 skills land in `<DSH_HOME>/skills` (13 rule skills, `00-index` from the npm package, and the
 `kb-paper/` directory); restart DSH; start a new conversation. The full walkthrough — dependencies, a
 machine with no system Python, model mirrors — is [docs/INSTALL.md](INSTALL.md).
@@ -63,7 +63,7 @@ and reports what it skipped.
 npx dsh-kb-rag install --agent codex        # or claude-code
 ```
 
-**Already on 1.6.8?** Uninstall the old entry, restart DSH, install 1.7.0 (additive). The library
+**Already on 1.6.8?** Uninstall the old entry, restart DSH, install 1.7.1 (additive). The library
 auto-migrates v4 → v6 (additive only); no re-ingest is needed. Figures for already-indexed papers
 arrive through `kb_figures({all: true})` or the next ingest. See
 [docs/UPGRADE-1.7.0.md](UPGRADE-1.7.0.md).

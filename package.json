@@ -11,6 +11,9 @@
     "./cordis.patch.yml": "./npm-package/cordis.patch.yml",
     "./package.json": "./package.json"
   },
+  "scripts": {
+    "prepare": "node npm-package/scripts/sync-agents.mjs"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",

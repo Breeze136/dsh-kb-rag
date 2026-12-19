@@ -42,10 +42,12 @@ export function preparePkg(sandbox) {
   const pkgDir = join(sandbox, 'pkg');
   const libDir = join(pkgDir, 'lib');
   mkdirSync(libDir, { recursive: true });
-  for (const f of ['index.js', 'guidance.js', 'client.js']) {
+  for (const f of ['index.js', 'guidance.js', 'bundled-skills.js', 'client.js']) {
     const src = join(REPO, 'npm-package', 'lib', f);
     if (existsSync(src)) cpSync(src, join(libDir, f));
   }
+  const skillsSrc = join(REPO, 'npm-package', 'skills');
+  if (existsSync(skillsSrc)) cpSync(skillsSrc, join(pkgDir, 'skills'), { recursive: true });
   writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: 'pkgtest', private: true, type: 'module' }), 'utf8');
 
   const scopeDir = join(pkgDir, 'node_modules', '@deepseek-ai');
@@ -83,9 +85,16 @@ export function makeCtx(opts = {}) {
     // 可选服务：不传就是"没有"（与真实宿主里 preset 未挂载时一致）。
     ...(opts.jobs !== undefined ? { jobs: opts.jobs } : {}),
     ...(opts.fs !== undefined ? { fs: opts.fs } : {}),
+    ...(opts.skills !== undefined ? { skills: opts.skills } : {}),
+    ...(opts.systemPrompt !== undefined ? { systemPrompt: opts.systemPrompt } : {}),
   };
   const ctx = {
     get: (n) => services[n],
+    inject(deps, callback) {
+      if (!Array.isArray(deps) || !deps.every((n) => services[n] !== undefined)) return () => {};
+      const d = callback(ctx);
+      return typeof d === 'function' ? d : () => {};
+    },
     timeout: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))),
     tools: { register(t) { registered.push(t); return () => { const i = registered.indexOf(t); if (i >= 0) registered.splice(i, 1); }; } },
     commands: registry,

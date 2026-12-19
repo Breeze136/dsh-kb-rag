@@ -35,7 +35,7 @@ DOC_B = ("Plimth lattice relaxation in layered perovskites\n\n"
          "Methods\n\nTime resolved photoluminescence with 400 nm excitation.\n")
 
 
-def _status_until_done(e, job_id, kb, ctx, label, tries=40):
+def _status_until_done(e, job_id, kb, ctx, label, tries=300):
     """轮询后台任务直到 done/error，返回最终响应；超时返回 None。"""
     seen_running = False
     for _ in range(tries):
@@ -100,13 +100,18 @@ def run(ctx):
         job = r5.get("job_id")
         ctx.check("30 篇 > 阈值 25 → 自动转后台并返回 job_id", isinstance(job, str) and len(job) > 0, job)
         if job:
-            st = _status_until_done(e, job, kb, ctx, "批量入库", tries=60)
+            st = _status_until_done(e, job, kb, ctx, "批量入库")
             if st is None:
-                ctx.check("批量后台任务在超时前完成", False, "轮询超时")
+                ctx.check("批量后台任务在超时前完成", False,
+                          "轮询超时；中止套件以免与前序后台任务并发写同一库")
+                raise RuntimeError("批量后台任务在轮询窗口内未完成，停止后续步骤")
             else:
                 res = st.get("result") or {}
                 tot = (res.get("totals") or {}) if isinstance(res, dict) else {}
                 ctx.check("后台任务 done 且 totals.added=30", tot.get("added") == 30, tot)
+                ctx.check("零分块后台任务不触发嵌入模型加载（避免无意义冷启动）",
+                          res.get("embedding") is None and res.get("embedding_error") is None,
+                          {k: res.get(k) for k in ("embedding", "embedding_error")})
 
         # ── ⑥ 去重幂等 ─────────────────────────────────────────────────────
         r6 = e.call("dedup", {"kb_root": str(kb)})
@@ -123,9 +128,23 @@ def run(ctx):
         r8 = e.call("ingest", {"kb_root": str(kb), "rebuild": True, "async_if_large": True})
         j8 = r8.get("job_id")
         if isinstance(j8, str) and j8:
-            st8 = _status_until_done(e, j8, kb, ctx, "rebuild", tries=60)
+            during_dedup = e.call("dedup", {"kb_root": str(kb)})
+            ctx.check("rebuild 运行期间 dedup 不被嵌入加载长锁阻塞",
+                      during_dedup.get("ok") is True and during_dedup.get("removed") == 0,
+                      during_dedup)
+            blocked_clear = e.call("clear", {"kb_root": str(kb), "confirm": True})
+            ctx.check("后台任务运行中 clear 明确拒绝（防清库后回写）",
+                      blocked_clear.get("ok") is False
+                      and j8 in str(blocked_clear.get("error") or "")
+                      and "后台任务" in str(blocked_clear.get("error") or ""),
+                      {k: blocked_clear.get(k) for k in ("ok", "active_jobs", "error")})
+            during_docs = e.call("stats", {"kb_root": str(kb)}).get("docs")
+            ctx.check("被拒绝的后台运行中 clear 未清掉数据", (during_docs or 0) == 32, during_docs)
+            st8 = _status_until_done(e, j8, kb, ctx, "rebuild")
             if st8 is None:
-                ctx.check("rebuild 后台任务完成", False, "轮询超时")
+                ctx.check("rebuild 后台任务完成", False,
+                          "轮询超时；中止套件以免与前序后台任务并发写同一库")
+                raise RuntimeError("rebuild 后台任务在轮询窗口内未完成，停止后续步骤")
             else:
                 res8 = st8.get("result") or {}
                 ctx.check("rebuild 后仍然有文档（不是清空）",
@@ -172,7 +191,11 @@ def run(ctx):
         j9 = r9.get("job_id")
         ctx.check("live_progress_path：26 篇仍然自动转后台", isinstance(j9, str) and len(j9) > 0, j9)
         if j9:
-            _status_until_done(e, j9, kb, ctx, "批量入库（live 进度）", tries=60)
+            st9 = _status_until_done(e, j9, kb, ctx, "批量入库（live 进度）")
+            if st9 is None:
+                ctx.check("批量入库（live 进度）在超时前完成", False,
+                          "轮询超时；中止套件以免与前序后台任务并发写同一库")
+                raise RuntimeError("live 进度后台任务在轮询窗口内未完成，停止后续步骤")
             ok_live = False
             for _ in range(20):
                 if live_async.exists():

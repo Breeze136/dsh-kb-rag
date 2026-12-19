@@ -30,17 +30,19 @@ kb_queue({action:'add', identifiers:['10.5555/12345678'], note:'第 3 节引用'
 
 - 发现需要哪篇就投哪篇，**可以反复投**；同一个 DOI 不会重复排队（pending/running/done 会跳过）。
 - 投完立刻回到自己的活（kb_search / kb_rag / 写作），不要等。
-- 需要看进度：`kb_queue({action:'status'})` → `counts` + 最近 30 条（含 bytes / path / error）。
+- 需要看进度：`kb_queue({action:'status'})` → `counts` + 最近 30 条（含 bytes / path / error）；
+  running 超过 `KB_QUEUE_STALE_S`（默认 3600 s）仍无完成记录会带 `stale:true` / `stale_running` / `stale_after_s`，疑似僵死（只提示，不自动重置）。
 
 ## 2. 子代理的动作（真正的下载者）
 
 ```
-kb_queue({action:'run', max:5, ingest:true})
+kb_queue({action:'run', max:5, ingest:true, budget_s:600})
   → {claimed:5, downloaded:3, skipped:1, counts:{done:3, failed:1, skipped:1}, files:[...]}
 ```
 
-- **一次 ≤5 篇**：每篇浏览器兜底约 2 分钟，批量太大会撞 5 分钟工具超时。
+- **一次 ≤5 篇**：每篇浏览器兜底约 2 分钟，批量太大会拖长调用；工具窗口现已覆盖 queue_run 的 30 分钟引擎 deadline，但小批更容易及时验收。
 - `ingest:true`：下完直接入库，主 agent 之后 `kb_search` 就能查到。
+- `budget_s`：整批下载总预算（秒，0=不限；默认取 `KB_BATCH_BUDGET_S`），超预算会停下并把未尝试条目记 skipped/deferred。
 - 排干后如果 `counts.pending > 0` 就再调一次 `run`（每次只吃 max 条）。
 - 失败条目已自动进 `.fetch-skips.json`（下次直接 `skipped`）；要重试传 `retry_skipped:true` 给 `kb_fetch`。
 
@@ -137,10 +139,10 @@ kb_queue({action:'run', max:5, ingest:true})
 |---|---|---|
 | `kb_fetch({identifiers:[…], budget_s:60, ingest:true})` | 到点停：剩余条目 `status:"skipped"` + `reason:"budget"`，响应给 `stopped_reason:"budget"`、`deferred`、`deferred_files[]`、`budget_elapsed_s`、`budget_s`；note 明写「未尝试」而非「拿不到」（`cmd_fetch`） | **同步下载要硬死线只用这个** |
 | `kb_queue({action:'add'})` | 0.3 s 返回，进 `pending` | 第一轮之前先投递 |
-| `kb_queue({action:'run', max:5, ingest:true})` | 子代理/后台 job 排干；⚠ **不转发 `budget_s`**（`cmd_queue_run` 只透传 identifiers / target_dir / network / retry_skipped / env / ingest） | 队列里没有死线，慢站会一直跑：队列适合「后台」，不适合「等它」 |
+| `kb_queue({action:'run', max:5, ingest:true, budget_s:600})` | 子代理/后台 job 排干；`budget_s` 会透传给整批 fetch，超预算停止并记 skipped/deferred | 队列仍有硬死线可用；小批跑完即验收 |
 | `kb_ingest` 大批量 | 自动转后台并返回 `job_id` | `kb_status({job_id})` 轮询；第一轮就写「入库在后台」 |
 
-**后遗症：队列卡在 `running`。** `run` 认领时立刻写 `running`、只认领 `pending`；进程被工具超时杀掉后该条永久停在 `running`，之后 `run` 报 `claimed:0` 而队列明明有货。恢复（先 `kb_queue status` 确认 `counts.running`，再跑）：
+**后遗症：队列卡在 `running`。** `run` 认领时立刻写 `running`、只认领 `pending`；进程被工具超时杀掉后该条会停在 `running`，之后 `run` 报 `claimed:0` 而队列明明有货。`kb_queue status` 会给超时条目打 `stale` 并返回 `stale_running`（阈值 `KB_QUEUE_STALE_S`，默认 3600 s；仅提示、不会自动重置）。确认没有下载进程在跑后，再做手工恢复：
 
 ```bash
 python - <<'PY'

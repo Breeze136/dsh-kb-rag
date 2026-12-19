@@ -10,7 +10,7 @@ dsh: true
 
 # 加断言，不是加"能跑"
 
-这个仓库的测试是**行为契约**，不是冒烟：27 个套件、1066 条断言，一条断言 = 一句可判真伪的话。
+这个仓库的测试是**行为契约**，不是冒烟：33 个套件、1174 条断言，一条断言 = 一句可判真伪的话。
 写新断言时先问：**它失败的样子是什么？** 如果你想象不出失败形态，这条断言大概没价值。
 
 ## 1. 一个套件长什么样
@@ -61,11 +61,11 @@ python tests/run.py --json /tmp/r.json      # 机器可读
 
 | 守卫 | 含义 | 常见触发 |
 |---|---|---|
-| 双份引擎逐字节 | `kb_engine.py` 与 `npm-package/kb_engine.py` 一致 | 改完忘了 `cp`（`--fix-twin` 只是缝补，先想清楚哪份对） |
+| npm 包生成物同步 | `kb_engine.py` / `scripts/` 等由 `sync-agents.mjs` 生成，副本不入库；测试前置自动同步 | 改了 `npm-package/` 里的副本而不是真源（同步会覆盖） |
 | 工作树未被测试改动 | 测试期间不许改 tracked 文件 | 边跑测试边改文件 / 测试写了仓库路径 |
 | 两个分发表一致 | serve 循环与一次性 main 的命令集一致（仅允 `answer`/`models_download`） | 加命令只加了一边 |
 | skill 副本与真源一致 | `docs/skills/*.md` ↔ `agents/<host>/plugin/skills/` | 改了 skill 没跑 `tools/sync-skills.mjs` |
-| 生成物逐字节 | `npm-package/scripts/`、`install*.cmd` 等与仓库源一致 | 手改了 `scripts/install.ps1` |
+| 生成物逐字节 | 同步后的 `npm-package/scripts/`、`install*.cmd` 等与仓库源一致 | 改了真源但没跑 `sync-agents.mjs`（测试前置也会同步） |
 
 ## 4. 三个坑（都真踩过）
 

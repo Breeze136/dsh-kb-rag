@@ -224,4 +224,70 @@ rep.check('客户端：进度条组件存在且两种形态都在',
   /function Bar\(props\)/.test(clientSrc) && /kbRagBar/.test(clientSrc), clientSrc.length);
 rep.check('客户端：首次准备卡片指向会话头部任务面板', /后台任务/.test(clientSrc));
 
+// ── 随包技能：新用户首轮自动可见并触发 skill ──────────────────────────────────
+// 场景回归：用户装完插件第一次用（未提 skill）时，模型根本看不到技能——因为 DSH「添加插件」
+// 只装 npm 包，不运行 install.ps1 的技能复制步骤；而只靠 session 规则时它又从未被宿主调用。
+// 这组用带 skills/systemPrompt 服务的 ctx 重跑一次 apply，验证：
+//   · 包内技能直接注册成 bundled provider（不依赖 <DSH_HOME>/skills 有副本）；
+//   · 第一次模型调用前的 system prompt 就带“先调用 skill(00-index)”的强规则；
+//   · provider 的 list/get 形状符合 DSH，正文去掉 frontmatter。
+const skillProviders = [];
+const promptSections = [];
+const skillPkg = JSON.parse(rep.readText('npm-package/package.json'));
+rep.check('首轮技能：bundled-skills.js 在 npm files[] 中（否则装完 import 就会失败）',
+  (skillPkg.files || []).includes('lib/bundled-skills.js'), skillPkg.files);
+const skillCtx = makeCtx({
+  skills: {
+    registerProvider(create) {
+      const provider = create({ signal: new AbortController().signal, invalidate() {} });
+      skillProviders.push(provider);
+      return () => {};
+    },
+  },
+  systemPrompt: {
+    section(def) { promptSections.push(def); return () => {}; },
+  },
+});
+mod.apply(skillCtx.ctx);
+rep.check('首轮技能：插件装载即注册 bundled skill provider', skillProviders.length === 1, skillProviders.length);
+rep.check('首轮技能：同时注册系统提示节（不是等工具结果才出现）',
+  promptSections.length === 1 && promptSections[0].name === 'plugin:kb-rag:skills',
+  JSON.stringify(promptSections.map((s) => s.name)));
+if (promptSections.length === 1) {
+  const rawText = promptSections[0].text;
+  const text = String(typeof rawText === 'function' ? rawText({ scope: undefined }) : (rawText || ''));
+  rep.check('首轮技能：提示节写明未提 skill 也必须先调 skill(00-index)',
+    /skill/.test(text) && /00-index/.test(text) && /即使使用者没有提到 skill/.test(text)
+      && /必须先调用/.test(text), text.slice(0, 220));
+  rep.check('首轮技能：提示节把范围限定在 kb-rag 相关任务', /涉及本地文献库或论文流程/.test(text), text.slice(0, 220));
+}
+if (skillProviders.length === 1) {
+  const provider = skillProviders[0];
+  const list = await provider.list();
+  const bySkill = Object.fromEntries(list.map((s) => [s.name, s]));
+  rep.check('首轮技能：包内 15 个 skill 全部列出（含 00-index）',
+    list.length === 15 && !!bySkill['00-index'] && !!bySkill['kb-answer-quality'] && !!bySkill['kb-paper'],
+    list.length);
+  rep.check('首轮技能：provider 符合 DSH 约定（bundled / rank 600 / 模型可调用）',
+    list.length > 0 && list.every((s) => s.provider === 'kb-rag-bundled' && s.source === 'bundled'
+      && s.rank === 600 && s.invocation && s.invocation.modelInvocable === true
+      && s.invocation.userInvocable === true),
+    list.slice(0, 2).map((s) => JSON.stringify({ name: s.name, provider: s.provider, rank: s.rank })).join(' '));
+  rep.check('首轮技能：目录型 kb-paper 的 resourceBase 指向自身目录',
+    !!bySkill['kb-paper'] && /[\\/]kb-paper$/.test(bySkill['kb-paper'].resourceBase.path),
+    bySkill['kb-paper'] && bySkill['kb-paper'].resourceBase.path);
+  if (bySkill['kb-paper']) {
+    const def = await provider.get(bySkill['kb-paper']);
+    rep.check('首轮技能：get() 返回正文且剥掉 frontmatter / 折叠 description 已展开',
+      !!def && /^# kb-paper/.test(def.content) && !def.content.startsWith('---')
+        && /论文写作/.test(def.description),
+      def && def.content.slice(0, 40));
+  }
+  if (bySkill['00-index']) {
+    const def = await provider.get(bySkill['00-index']);
+    rep.check('首轮技能：00-index 可读取、正文含路由表', !!def && /技能索引/.test(def.content),
+      def && def.content.slice(0, 60));
+  }
+}
+
 rep.finish();

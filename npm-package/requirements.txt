@@ -1,8 +1,0 @@
-PyMuPDF>=1.24
-numpy>=1.24
-faiss-cpu>=1.8
-sentence-transformers>=3.0
-# Pillow is used by figure extraction (PNG -> JPEG / resize); without it all figures fail.
-Pillow>=10
-# Optional (native DOCX parsing; the engine falls back to zip + regex when missing)
-# python-docx>=1.1
