@@ -7,7 +7,8 @@
 最后被 top-k 捞出来当成"库内证据"。
 
 两条判据（都可回退）：
-  · 空壳：PDF < KB_JUNK_MIN_BYTES（默认 4096 B）→ 解析之前就拒（实测那种壳 404 B）；
+  · 空壳：PDF < KB_JUNK_MIN_BYTES（默认 4096 B）只是进一步检查的条件，先解析：
+    有正文、有图像/矢量内容或加密都不判空壳；只有小且确实没正文（或根本打不开）才拒；
   · 错误页：正文短 + 命中强/弱特征串；强特征还要求全文 ≤ 6000 字符、页数 ≤ 3
     （只靠"短"判不出来——Anubis 页会排成 2 页、1399 字符）。
 关掉：`KB_INGEST_JUNK=0`；调阈值：`KB_JUNK_MIN_BYTES` / `KB_JUNK_MIN_CHARS` / `KB_JUNK_MAX_CHARS`。
@@ -68,7 +69,15 @@ def run(ctx):
         k.KB_JUNK_GATE, k.KB_JUNK_MIN_BYTES, k.KB_JUNK_MIN_CHARS, k.KB_JUNK_MAX_CHARS)
     try:
         # —— A. 纯函数级：两条判据的边界 ——
-        ctx.check("空壳：404 B 判空壳", "空壳" in (k._shell_reason("a.pdf", 404) or ""))
+        ctx.check("小体积 PDF 仅凭体积不拒（尚未解析时放行）", k._shell_reason("a.pdf", 404) is None)
+        ctx.check("小体积且确认无正文 → 空壳", "空壳" in (k._shell_reason("a.pdf", 404, "", {}) or ""))
+        ctx.check("小体积但有正文 → 放行（不再按体积误杀）",
+                  k._shell_reason("a.pdf", 404, "Graphene films on copper.", {}) is None)
+        ctx.check("小体积但含图像/矢量或加密 → 不判空壳",
+                  k._shell_reason("a.pdf", 404, "", {"_has_nontext": True}) is None
+                  and k._shell_reason("a.pdf", 404, "", {"_encrypted": True}) is None)
+        ctx.check("小体积且无法打开 → 空壳（无法解析出正文）",
+                  "无法解析" in (k._shell_reason("a.pdf", 404, "", {"_unopenable": True}) or ""))
         ctx.check("空壳：1 MB 不判", k._shell_reason("a.pdf", 1048576) is None)
         ctx.check("空壳：非 PDF 不看体积（短 md 得放行）", k._shell_reason("a.md", 200) is None)
 
@@ -96,8 +105,10 @@ def run(ctx):
         src = ctx.tmpdir("junk_docs")
         good = src / "good.pdf"
         _make_pdf(good, GOOD_LINES, pages=3)
-        shell = src / "shell.pdf"                       # 404 壳：体积闸门，不解析
+        shell = src / "shell.pdf"                       # 404 壳：小且打不开 → 解析失败后判空壳
         shell.write_bytes(b"%PDF-1.4\n" + b"Access Denied " * 28 + b"\n%%EOF\n")
+        small_valid = src / "small_valid.pdf"           # 小体积但正文可读：先解析，不误杀
+        _make_pdf(small_valid, ["Graphene films on copper."], pages=1)
         bot = src / "bot.pdf"                           # 拦截页：文本闸门
         _make_pdf(bot, BOT_PAGE, pages=2)
         scan = src / "scan.pdf"                         # 扫描件：有体积、无文本层 → no text extracted
@@ -110,7 +121,7 @@ def run(ctx):
         _doc.save(str(scan))
         _doc.close()
 
-        tiny = src / "tiny.pdf"                         # 小空白页：体积闸门先命中（空壳）
+        tiny = src / "tiny.pdf"                         # 小空白页：解析后无正文、无图文 → 空壳
         _doc = _fitz.open()
         _doc.new_page()
         _doc.save(str(tiny))
@@ -124,7 +135,7 @@ def run(ctx):
         saved_fig = k.KB_FIG_INGEST
         k.KB_FIG_INGEST = False                         # 测试只关心入库判定，不抽图
         try:
-            for p in (good, shell, bot, scan, tiny):
+            for p in (good, small_valid, shell, bot, scan, tiny):
                 k._ingest_file(db, Path(p), False, files, totals)
             db.commit()
         finally:
@@ -133,6 +144,9 @@ def run(ctx):
         by_name = {Path(f["path"]).name: f for f in files}
         ctx.check("正常论文 → added", by_name["good.pdf"]["status"] == "added",
                   by_name["good.pdf"])
+        ctx.check("小体积但正文可读的 PDF（<4 KB）→ added（不再被体积闸门误杀）",
+                  small_valid.stat().st_size < min_bytes and by_name["small_valid.pdf"]["status"] == "added",
+                  (small_valid.stat().st_size, by_name["small_valid.pdf"]["status"]))
         ctx.check("404 壳 → rejected（理由含空壳）",
                   by_name["shell.pdf"]["status"] == "rejected"
                   and "空壳" in (by_name["shell.pdf"].get("reason") or ""), by_name["shell.pdf"])
@@ -143,16 +157,18 @@ def run(ctx):
                   by_name["scan.pdf"]["status"] == "error"
                   and "no text extracted" in (by_name["scan.pdf"].get("error") or ""),
                   by_name["scan.pdf"])
-        ctx.check("小空白 PDF（<4 KB）走体积闸门 → rejected（空壳）",
+        ctx.check("小空白 PDF（<4 KB）解析后确认无正文 → rejected（空壳）",
                   by_name["tiny.pdf"]["status"] == "rejected"
                   and "空壳" in (by_name["tiny.pdf"].get("reason") or ""), by_name["tiny.pdf"])
-        ctx.check("totals.rejected=3 / added=1 / errors=1",
-                  totals["rejected"] == 3 and totals["added"] == 1 and totals["errors"] == 1,
+        ctx.check("totals.rejected=3 / added=2 / errors=1",
+                  totals["rejected"] == 3 and totals["added"] == 2 and totals["errors"] == 1,
                   {kk: totals[kk] for kk in ("added", "rejected", "errors")})
 
         rows = db.execute("SELECT title FROM docs").fetchall() if db else []
         titles = [str(r["title"] or "") for r in rows]
-        ctx.check("库里只有 1 篇（垃圾没进 docs）", len(titles) == 1, titles)
+        ctx.check("库里只有 2 篇（正常论文 + 小体积有效 PDF；垃圾没进 docs）", len(titles) == 2, titles)
+        ctx.check("小体积有效 PDF 的正文进了 docs（标题可读）",
+                  any("Graphene films on copper" in t for t in titles), titles)
         ctx.check("库里没有 bot/Denied 标题",
                   not any(("bot" in t) or ("Denied" in t) for t in titles), titles)
         db.close()
@@ -181,12 +197,12 @@ def run(ctx):
         # —— D. 可回退与可调阈值 ——
         k.KB_JUNK_GATE = False
         ctx.check("KB_INGEST_JUNK=0 时两条判据都放行",
-                  k._shell_reason("a.pdf", 404) is None
+                  k._shell_reason("a.pdf", 404, "", {}) is None
                   and k._junk_reason(bot_text, None, {"_pages": 2}) is None)
         k.KB_JUNK_GATE = gate
         k.KB_JUNK_MIN_BYTES = 100
         ctx.check("阈值可调：MIN_BYTES=100 时 404 B 不再判空壳",
-                  k._shell_reason("a.pdf", 404) is None)
+                  k._shell_reason("a.pdf", 404, "", {}) is None)
     finally:
         k.KB_JUNK_GATE = gate
         k.KB_JUNK_MIN_BYTES = min_bytes

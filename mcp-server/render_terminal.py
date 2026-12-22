@@ -1449,7 +1449,7 @@ def _render_mcp_status(d, opts):
         # cwd_warning 键，把“当前目录还有另一个库”这条最关键告警整条吞掉了。
         lines.extend(box.wrapped("- " + _glyphs(opts)["warn"] + " " + _plain(warning),
                                  "warn", subsequent="  ", max_rows=4))
-    lines.extend(box.wrapped("- 覆盖方式：KB_RAG_ROOT 环境变量，或每次调用传 kb_root",
+    lines.extend(box.wrapped("- 覆盖方式：root set / config.json / KB_RAG_ROOT 环境变量，或每次调用传 kb_root",
                              "dim", subsequent="  ", max_rows=2))
     gaps = d.get("structural_gaps") or []
     if gaps:

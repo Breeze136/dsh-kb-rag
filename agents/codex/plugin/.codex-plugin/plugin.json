@@ -1,5 +1,5 @@
 {
-  "version": "1.7.1",
+  "version": "1.7.2",
   "name": "kb-rag",
   "description": "本地文献知识库（PDF / Zotero → 单个 SQLite 索引，纯本地嵌入与精排）的检索与 RAG 问答插件。\n\nAliases: @kb-rag, kb, 知识库.\n\n需要查文献里的事实、术语、数据或机制，要把几篇文献综合起来讲，要确认某个数字在原文里到底是实测还是作者推断，或者要把一批 PDF / Zotero 库入进知识库时使用。检索请用英文术语串（库内正文以英文为主），引用一律带 DOI 链接。",
   "author": {

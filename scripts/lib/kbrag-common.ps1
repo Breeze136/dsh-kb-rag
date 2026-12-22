@@ -32,7 +32,7 @@ $script:KbragDepPackages = @(
 )
 #: 复检用的模块名（importlib.find_spec，不 import，避免 torch 拖慢）。
 #: 复检用的模块名（importlib.find_spec，不 import，避免 torch 拖慢）。
-$script:KbragDepModules = @("fitz", "numpy", "faiss", "sentence_transformers", "PIL", "mcp")
+$script:KbragDepModules = @("fitz", "numpy", "faiss", "sentence_transformers", "torch", "PIL", "mcp")
 
 #: kb-paper（论文流水线）的**可选**依赖。默认不装：只做检索/问答的用户不该为
 #: PyYAML + python-docx（+ 传递依赖 lxml，约 4.3 MB 下载 / 11.7 MB 装完）付成本。
@@ -181,7 +181,7 @@ function Test-KbragPythonUsable([string]$Exe) {
 #:   KB_PYTHON → -Prefer/PATH(py -3 / python / python3) → DSH 桌面运行时 → 常见安装目录通配。
 #: 返回 @{ Exe; Version; Source } 或 $null。$Exe 一律是**绝对路径**（.mcp.json 里写死的就是它）。
 function Resolve-KbragBasePython {
-  param([string]$Prefer = "")
+  param([string]$Prefer = "", [switch]$Offline312)
 
   $seen = @{}
   $candidates = New-Object System.Collections.ArrayList
@@ -212,7 +212,8 @@ function Resolve-KbragBasePython {
     if (-not $cmd) { continue }
     if ($name -eq "py") {
       $real = $null
-      try { $real = (& py -3 -c "import sys; print(sys.executable)" 2>$null) } catch { }
+      $pyVersion = if ($Offline312) { "-3.12" } else { "-3" }
+      try { $real = (& py $pyVersion -c "import sys; print(sys.executable)" 2>$null) } catch { }
       if ($real) { & $add "$real".Trim() "PATH (py -3)" }
     } else {
       & $add $cmd.Source "PATH ($name)"
@@ -239,6 +240,7 @@ function Resolve-KbragBasePython {
 
   foreach ($cand in $candidates) {
     $ver = Test-KbragPythonUsable $cand.Exe
+    if ($Offline312 -and $ver -notlike "3.12*") { continue }
     if ($ver) { return [pscustomobject]@{ Exe = $cand.Exe; Version = $ver; Source = $cand.Source } }
   }
   return $null
@@ -328,7 +330,7 @@ function Get-KbragPythonTxt {
 #: 混进 stdout 后 JSON 解析直接失败，会把已装好的环境误判成"缺失（空）"（2026-11-17 真机复现）。
 #: -Modules 可覆盖要探测的模块（见 kb-paper 可选依赖）；-FindSpec 只查存在性、不 import。
 function Get-KbragDepState([string]$PythonExe, [string[]]$Modules = @(), [switch]$FindSpec) {
-  $mods = if ($Modules -and $Modules.Count -gt 0) { $Modules } else { @('mcp', 'fitz', 'numpy', 'faiss', 'sentence_transformers', 'torch') }
+  $mods = if ($Modules -and $Modules.Count -gt 0) { $Modules } else { $script:KbragDepModules }
   $probe = @'
 import importlib, importlib.util, json, sys
 from importlib import metadata as md
@@ -383,7 +385,7 @@ function Invoke-KbragPipStep {
     [string]$LogDir = "",
     [switch]$DryRun
   )
-  $args = @("-m", "pip", "install", "--disable-pip-version-check", "--no-input")
+  $args = @("-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--timeout", "60", "--retries", "4", "--progress-bar", "off", "--no-compile")
   $args += $Specs
   if ($Mirror) { $args += @("-i", $Mirror) }
   $log = ""
@@ -460,7 +462,7 @@ function Install-KbragPythonDeps {
     foreach ($spec in $ExtraSpecs) {
       if ($spec) { Out-Kbrag ("    [dry-run] " + $PythonExe + " -m pip install " + $spec) "DarkGray" }
     }
-    Out-Kbrag "    [dry-run] 装完复检：importlib.find_spec(fitz / numpy / faiss / sentence_transformers / mcp)" "DarkGray"
+    Out-Kbrag "    [dry-run] 装完复检：importlib.find_spec(fitz / numpy / faiss / sentence_transformers / torch / PIL / mcp)" "DarkGray"
     if ($Paper) {
       foreach ($entry in $script:KbragPaperDepPlan) {
         Out-Kbrag ("    [dry-run] 可选论文依赖：" + $PythonExe + " -m pip install --disable-pip-version-check --no-input " + ($entry.Specs -join " ")) "DarkGray"
@@ -650,7 +652,10 @@ function Invoke-KbragModelsDownload {
   # {kb_root:C:\x,mirror:cn,roles:[embed,rerank]} → 引擎报 "bad argv JSON"。
   # 也就是说 1.7.0 之前 PowerShell 侧的模型预下载一次都没真正成功过（只走过"已缓存"分支）。
   # （bash 侧没有这个问题，install.sh 里照原样传。）
-  $payloadArg = $payload -replace '"', '\"'
+  $payloadArg = $payload
+  if ($PSVersionTable.PSVersion.Major -lt 7 -or $PSNativeCommandArgumentPassing -notin @('Standard','Windows')) {
+    $payloadArg = $payload -replace '"', '\"'
+  }
   $lines = New-Object System.Collections.ArrayList
   & $PythonExe $Engine "models_download" $payloadArg 2>&1 | ForEach-Object {
     $text = "$_"
@@ -674,7 +679,8 @@ function Invoke-KbragModelsDownload {
     }
   }
   return [pscustomobject]@{
-    Ok = ($code -eq 0 -and $obj -and $obj.ok)
+    Ok = ($code -eq 0 -and $obj -and $obj.ok -eq $true -and
+          $obj.roles.embed.ready -eq $true -and $obj.roles.rerank.ready -eq $true)
     Error = $(if ($obj -and $obj.error) { "$($obj.error)" } else { Get-KbragTail $lines 4 })
     Json = $obj
     Log = $log
@@ -683,16 +689,137 @@ function Invoke-KbragModelsDownload {
   }
 }
 
+# ---------------------------------------------------------------- 统一数据根（引擎 root 命令）
+
+#: 调用引擎 `root` 命令：`python kb_engine.py root <show|init> '<JSON>'`。
+#: 推荐盘 / 配置路径 / kb_root / 模型缓存的解析全部由引擎完成，安装器不重写一套算法。
+#: 注意：root 命令即使业务失败也可能退出码为 0（JSON 里 ok=false），必须同时判 ok。
+#: 返回 @{ Ok; Json; Error; Raw; Code; TimedOut }。
+function Invoke-KbragRootCommand {
+  param(
+    [string]$PythonExe,
+    [string]$Engine,
+    [string]$Action = "show",
+    [string]$DataRoot = "",
+    [int]$TimeoutSec = 0
+  )
+  if (-not $TimeoutSec) { $TimeoutSec = Get-KbragTimeout "root" }
+  $payload = '{"action":"show"}'
+  if ($Action -ne "show") {
+    $fields = @{ action = $Action }
+    if ($DataRoot) { $fields["data_root"] = $DataRoot }
+    $payload = $fields | ConvertTo-Json -Compress
+  }
+  $r = Invoke-KbragNative -Exe $PythonExe -Arguments @($Engine, "root", $Action, $payload) `
+    -TimeoutSec $TimeoutSec -NoEcho
+  $raw = "$($r.StdOut)"
+  $obj = $null
+  $jline = @($raw -split "`r?`n" | Where-Object { "$_".Trim().StartsWith("{") } | Select-Object -Last 1)
+  if ($jline.Count -gt 0) {
+    try { $obj = ("$($jline[0])" | ConvertFrom-Json) } catch { $obj = $null }
+  }
+  $ok = ($r.Code -eq 0 -and $obj -and $obj.ok -eq $true)
+  $err = ""
+  if (-not $ok) {
+    if ($r.TimedOut) { $err = "root " + $Action + " 超过 " + $TimeoutSec + "s 未返回" }
+    elseif ($obj -and $obj.error) { $err = "$($obj.error)" }
+    else { $err = Get-KbragShort ("$($r.StdOut) $($r.StdErr)".Trim()) 300 }
+    if (-not $err) { $err = "root " + $Action + " 退出码 " + $r.Code }
+  }
+  return [pscustomobject]@{ Ok = [bool]$ok; Json = $obj; Error = $err; Raw = $raw; Code = $r.Code; TimedOut = $r.TimedOut }
+}
+
+#: 读取共享数据根配置状态（只读；root show 不写任何文件）。失败返回 $null。
+function Get-KbragRootState {
+  param([string]$PythonExe = "", [string]$Engine = "")
+  if (-not $PythonExe -or -not $Engine) { return $null }
+  if (-not (Test-Path -LiteralPath $Engine)) { return $null }
+  $r = Invoke-KbragRootCommand -PythonExe $PythonExe -Engine $Engine -Action "show"
+  if ($r.Ok -and $r.Json) { return $r.Json }
+  return $null
+}
+
+#: 共享配置文件路径：KB_RAG_CONFIG → Windows %LOCALAPPDATA%\kb-rag\config.json
+#: → POSIX ${XDG_CONFIG_HOME:-~/.config}/kb-rag/config.json（与引擎 _root_config_path 一致）。
+function Get-KbragConfigPath {
+  if ($env:KB_RAG_CONFIG) { return [System.IO.Path]::GetFullPath($env:KB_RAG_CONFIG) }
+  if ($env:LOCALAPPDATA) { return [System.IO.Path]::Combine($env:LOCALAPPDATA, "kb-rag", "config.json") }
+  $xdg = $env:XDG_CONFIG_HOME
+  if (-not $xdg) { $xdg = [System.IO.Path]::Combine($env:USERPROFILE, ".config") }
+  return [System.IO.Path]::Combine($xdg, "kb-rag", "config.json")
+}
+
+#: 读 config.json（不存在 / 坏 JSON → $null，不抛错）。只读，不写。
+function Read-KbragConfig {
+  $path = Get-KbragConfigPath
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+  try {
+    $raw = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+    if (-not "$raw".Trim()) { return $null }
+    return ($raw | ConvertFrom-Json)
+  } catch {
+    return $null
+  }
+}
+
+#: 模型缓存根的解析（只读）：HF_HUB_CACHE → HUGGINGFACE_HUB_CACHE → HF_HOME\hub
+#: → （给了解释器时）引擎 root show 的 hf_hub_cache → config.json 的 hf_hub_cache
+#: → <data_root>\models\huggingface\hub → 旧默认 ~/.cache/huggingface/hub。
+#: 显式环境变量永远优先，绝不被配置覆盖。
+function Get-KbragHfCacheRoot {
+  param([string]$PythonExe = "", [string]$Engine = "")
+  if ($env:HF_HUB_CACHE) { return $env:HF_HUB_CACHE }
+  if ($env:HUGGINGFACE_HUB_CACHE) { return $env:HUGGINGFACE_HUB_CACHE }
+  if ($env:HF_HOME) { return (Join-Path $env:HF_HOME "hub") }
+  if ($PythonExe -and $Engine) {
+    $state = Get-KbragRootState -PythonExe $PythonExe -Engine $Engine
+    if ($state -and $state.hf_hub_cache) { return [string]$state.hf_hub_cache }
+  }
+  $cfg = Read-KbragConfig
+  if ($cfg) {
+    if ($cfg.hf_hub_cache) { return [string]$cfg.hf_hub_cache }
+    if ($cfg.data_root) {
+      return [System.IO.Path]::Combine([string]$cfg.data_root, "models", "huggingface", "hub")
+    }
+  }
+  if ($env:XDG_CACHE_HOME) { return (Join-Path $env:XDG_CACHE_HOME "huggingface\hub") }
+  return (Join-Path $env:USERPROFILE ".cache\huggingface\hub")
+}
+
 #: 模型缓存状态（只 stat，不联网）：返回 @{ Embed; Rerank; Ready }。
+#: 缓存根与引擎共用同一套解析（见 Get-KbragHfCacheRoot）；-PythonExe/-Engine 给出时
+#: 直接用引擎 root show 的结果，避免 PowerShell 与引擎各算各的。
 function Get-KbragModelCacheState {
-  param([string]$EmbedModel = "", [string]$RerankModel = "")
+  param([string]$EmbedModel = "", [string]$RerankModel = "", [string]$PythonExe = "", [string]$Engine = "")
   if (-not $EmbedModel) { $EmbedModel = if ($env:KB_EMBED_MODEL) { $env:KB_EMBED_MODEL } else { "BAAI/bge-small-zh-v1.5" } }
   if (-not $RerankModel) { $RerankModel = if ($env:KB_RERANK_MODEL) { $env:KB_RERANK_MODEL } else { "BAAI/bge-reranker-base" } }
-  $root = if ($env:HF_HOME) { $env:HF_HOME } elseif ($env:HF_HUB_CACHE) { $env:HF_HUB_CACHE } else { Join-Path $env:USERPROFILE ".cache\huggingface" }
+  $root = Get-KbragHfCacheRoot -PythonExe $PythonExe -Engine $Engine
   $check = {
     param($model)
-    $dir = Join-Path $root ("hub\models--" + ($model -replace '/', '--'))
-    return (Test-Path -LiteralPath $dir)
+    if (Test-Path -LiteralPath $model -PathType Container) {
+      $dirs = @(Get-Item -LiteralPath $model)
+    } else {
+      $dir = Join-Path $root ("models--" + ($model -replace '/', '--') + "\snapshots")
+      $dirs = @(Get-ChildItem -Directory -LiteralPath $dir -ErrorAction SilentlyContinue)
+    }
+    foreach ($snapshot in $dirs) {
+      $files = @(Get-ChildItem -File -LiteralPath $snapshot.FullName -ErrorAction SilentlyContinue)
+      # HF 的链接在 Windows 上 Length 可能为零。打开文件以检查实际目标。
+      $cfg = $false
+      $weights = $false
+      foreach ($file in $files) {
+        if ($file.Name -notmatch '^(config|modules)\.json$|\.(safetensors|bin|onnx|pt|pth|ckpt)$') { continue }
+        $stream = $null
+        try {
+          $stream = [IO.File]::OpenRead($file.FullName)
+          if ($stream.Length -gt 0) {
+            if ($file.Extension -eq '.json') { $cfg = $true } else { $weights = $true }
+          }
+        } catch { continue } finally { if ($stream) { $stream.Dispose() } }
+        if ($cfg -and $weights) { return $true }
+      }
+    }
+    return $false
   }
   $embed = & $check $EmbedModel
   $rerank = & $check $RerankModel
@@ -731,6 +858,7 @@ $script:KbragLogWriter = $null
 #: 名字 = 步骤 id（install.ps1 / install-codex.ps1 里调用 Invoke-KbragNative/Invoke-Smoke 时传）。
 #: KB_INSTALL_TIMEOUT 可整体覆盖（调时序、压测、CI 缩短等待用）。
 $script:KbragTimeouts = @{
+  "root"         = 60
   "engine-smoke" = 240
   "mcp-smoke"    = 240
   "node-check"   = 90
@@ -999,7 +1127,30 @@ function ConvertTo-KbragQuotedArg {
   $a = "$Arg"
   if ($a -eq "") { return '""' }
   if ($a -notmatch '[\s"]') { return $a }
-  return '"' + ($a -replace '"', '\"') + '"'
+  # MSVCRT/CommandLineToArgvW 规则：反斜杠只在引号前有特殊含义。
+  # 必须把「引号前的 N 个反斜杠」写成 2N 个，末尾的反斜杠也要成对，
+  # 否则 JSON 参数里的 "C:\\path\\"（结尾反斜杠）会被吃掉一个反斜杠。
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $bs = 0
+  foreach ($ch in $a.ToCharArray()) {
+    if ($ch -eq [char]'\') { $bs++; continue }
+    if ($ch -eq [char]'"') {
+      if ($bs -gt 0) { [void]$sb.Append([char]'\', $bs * 2) }
+      [void]$sb.Append([char]'\')
+      [void]$sb.Append([char]'"')
+      $bs = 0
+      continue
+    }
+    if ($bs -gt 0) {
+      [void]$sb.Append([char]'\', $bs)
+      $bs = 0
+    }
+    [void]$sb.Append($ch)
+  }
+  if ($bs -gt 0) { [void]$sb.Append([char]'\', $bs * 2) }
+  [void]$sb.Append('"')
+  return $sb.ToString()
 }
 
 #: 跑一个外部命令：捕获 stdout/stderr 到临时文件 → 回显 + 落日志 → 返回证据。

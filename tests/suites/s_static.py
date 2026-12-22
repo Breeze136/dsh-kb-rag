@@ -170,12 +170,12 @@ def run(ctx):
               "_browser_channel_unavailable(len(human))" in src and "在本机不成立" in src,
               "队列状态缺 browser_channel 提示")
 
-    ctx.check("kb_stats 回显库根（多工作区时能看出读写的是哪个 .kb）",
-              '"库根："' in idx and '"kb_root": str(Path(req.get("kb_root")' in src,
+    ctx.check("kb_stats 回显共享数据根解析出的库根（能看出读写的是哪个库）",
+              '"库根："' in idx and '"kb_root": str(Path(resolve_kb_root(req.get("kb_root"))' in src,
               "缺 kb_root 回显")
 
     # —— 引擎版本/解析器版本 ——
-    ctx.check("引擎 VERSION 与 package.json 同步（3.7.6）", eng.VERSION == "3.7.6", eng.VERSION)
+    ctx.check("引擎 VERSION 与 package.json 同步（3.8.0）", eng.VERSION == "3.8.0", eng.VERSION)
     ctx.check("PARSER_REV 已提升到 5（References 判定改动）", eng.PARSER_REV == 5, eng.PARSER_REV)
     ctx.check("CHUNK_AFFECTING_REVS 含 5", 5 in eng.CHUNK_AFFECTING_REVS,
               sorted(eng.CHUNK_AFFECTING_REVS))

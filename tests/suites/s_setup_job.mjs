@@ -10,16 +10,9 @@
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
-import { makeReporter, preparePkg, hostHarness, loadHostPlugin, REPO } from './_nodehelper.mjs';
+import { makeReporter, preparePkg } from './_nodehelper.mjs';
 
 const rep = makeReporter();
-
-// 动态半边（plugin/host.js）已于 2026-12-06 退役：本套件针对的是那个已退役的实现，
-// 现代码统一在 npm-package/lib/index.js（由 s_static / 其它套件覆盖）。退役期直接跳过。
-if (readFileSync(join(REPO, 'plugin', 'host.js'), 'utf8').includes('动态半边已退役')) {
-  rep.skip('动态半边已退役（2026-12-06）：整份动态半边套件跳过，实现统一在 npm-package/lib/index.js');
-  process.exit(0);
-}
 
 const sandbox = process.cwd();
 const { dir } = preparePkg(sandbox);
@@ -46,14 +39,21 @@ function makeCtx(opts = {}) {
   const registered = [];
   const commands = [];
   const started = [];
+  const allSpawns = [];
+  const requests = [];
   const probe = opts.probe || probeMissing;
   const extraSubprocessSpawns = [];
+  let installed = false;
   const subprocess = {
     resolveExecutable: async () => 'python',
     spawn(spec) {
       const argv = spec.argv || [];
+      allSpawns.push(argv);
       const isEngine = String(argv[1] || '').endsWith('kb_engine.py') && argv[2] === 'serve';
       const isDownload = argv[2] === 'models_download';
+      const isRoot = String(argv[1] || '').endsWith('kb_engine.py') && argv[2] === 'root';
+      // 1.7.2 修复流程：模型下载就绪后自动跑包内 verify_install.py 真实验收（无 --cache）。
+      const isVerify = argv[1] === '-B' && String(argv[2] || '').endsWith('verify_install.py');
       // 启动期的依赖探测（python -c ... find_spec）：必须立刻返回 []，否则 depsGate 永不开闸，
       // 所有 runEngine 都会挂住（踩过：套件停在 kb_search.execute 上不动）。
       const isDepProbe = argv[1] === '-c';
@@ -68,6 +68,7 @@ function makeCtx(opts = {}) {
             if (!isEngine) return;
             let req;
             try { req = JSON.parse(String(text).trim()); } catch { return; }
+            requests.push(req);
             let response = { ok: true, engine: '3.6.0' };
             if (req.command === 'models') response = probe;
             else if (req.command === 'search') {
@@ -84,13 +85,55 @@ function makeCtx(opts = {}) {
           },
         },
         collected: {
-          stdout: { readFrom() { const text = chunks.join(''); return { text, nextOffset: text.length, lossy: false }; } },
+          stdout: { readFrom(offset = 0) {
+            const text = chunks.join('');
+            return { text: text.slice(offset), nextOffset: text.length, lossy: false };
+          } },
           stderr: { readFrom() { return { text: '', nextOffset: 0, lossy: false }; } },
         },
       };
       if (isDepProbe) {
-        chunks.push('[]' + String.fromCharCode(10));
+        chunks.push(JSON.stringify(installed ? [] : (opts.missing || [])) + '\n');
         setTimeout(() => resolveDone({ exitCode: 0 }), 0);
+      }
+      if (isRoot) {
+        // 1.7.2 的新数据根架构：DSH 不自行猜盘/写配置，root ensure/show 由引擎负责。
+        // 假引擎返回与真实 root 命令同形的 JSON，并立即退出；否则 await handle.done 会永久挂住。
+        const autoRoot = join(sandbox, 'auto-data');
+        const autoKb = join(autoRoot, 'kb');
+        chunks.push(JSON.stringify({
+          ok: true,
+          config_path: join(progressDir, 'config.json'),
+          config_exists: false,
+          config_error: '',
+          data_root: autoRoot,
+          data_root_source: 'recommended',
+          kb_root: autoKb,
+          kb_root_source: 'recommended',
+          hf_hub_cache: join(autoRoot, 'models', 'huggingface', 'hub'),
+          hf_hub_cache_source: 'recommended',
+          recommended_data_root: autoRoot,
+          warnings: [],
+          created: argv[3] === 'ensure',
+        }) + '\n');
+        setTimeout(() => resolveDone({ exitCode: 0 }), 0);
+      }
+      if (isVerify) {
+        chunks.push('PDF + embeddings + hybrid search + reranking OK\n');
+        setTimeout(() => resolveDone({ exitCode: opts.verifyExitCode || 0 }), 5);
+      }
+      if (argv.includes("-FromDsh") || argv.includes("--from-dsh")) {
+        extraSubprocessSpawns.push(argv);
+        chunks.push("== 2/6 install\nCollecting torch>=2\nDownloading https://user:secret@example.invalid/file\n");
+        setTimeout(() => {
+          chunks.push("== 6/6 models\n== 验收\n");
+          if (!opts.noMarker) {
+            writeFileSync(join(progressDir, "python.txt"), "prepared-python\n");
+            chunks.push("KB_RAG_SETUP_OK\n");
+            installed = true;
+          }
+          resolveDone({exitCode: opts.exitCode || 0});
+        }, 60);
       }
       if (isDownload) {
         extraSubprocessSpawns.push(argv);
@@ -118,6 +161,7 @@ function makeCtx(opts = {}) {
             total_bytes: 96 * 1024 * 1024, percent: 100, phase: 'ready',
           }), 'utf8');
           chunks.push(JSON.stringify({ ok: true, roles: { embed: { ready: true } } }) + '\n');
+          if (typeof opts.onDownloadReady === 'function') opts.onDownloadReady();
           resolveDone({ exitCode: 0 });
         }, 30);
       }
@@ -136,7 +180,7 @@ function makeCtx(opts = {}) {
         append(text, options) { logs.push({ text: String(text), channel: options && options.channel }); },
       };
       const hooks = spec.run(handle);
-      const rec = { id, spec, progress, logs, outcome: null };
+      const rec = { id, spec, progress, logs, hooks, outcome: null };
       hooks.done.then((out) => { rec.outcome = out; }, (e) => { rec.outcome = { status: 'rejected', detail: String(e) }; });
       started.push(rec);
       return id;
@@ -145,7 +189,7 @@ function makeCtx(opts = {}) {
     get(id) { return { id, status: 'running', label: 'stub', progress: '41%' }; },
   };
 
-  const services = { subprocess, jobs, sandboxPolicy: {}, commands: undefined, userQuestions: opts.userQuestions };
+  const services = { subprocess, jobs, sandboxPolicy: {}, commands: { register(c) { commands.push(c); } }, userQuestions: opts.userQuestions };
   const ctx = {
     get: (n) => services[n],
     timeout: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))),
@@ -155,7 +199,7 @@ function makeCtx(opts = {}) {
     on() {},
     logger: { warn() {}, error() {}, log() {} },
   };
-  return { ctx, registered, commands, started, subprocessSpawns: extraSubprocessSpawns };
+  return { ctx, registered, commands, started, subprocessSpawns: extraSubprocessSpawns, allSpawns, requests };
 }
 
 const mod = await import(pathToFileURL(join(dir, 'lib', 'index.js')).href);
@@ -274,72 +318,207 @@ const exec = { agent: { id: 'S1' }, callId: 'call-1', rootCallId: 'root-1' };
   rep.check('静态半边：任务的 detail 给镜像开关',
     /HF_ENDPOINT=https:\/\/hf-mirror\.com|KB_HF_MIRROR_FIRST=1/.test(detail), detail.slice(0, 240));
 
-  // —— 动态半边：/kb setup 的失败输出（宿主控制台 + 命令返回文本）——
-  const harness = await hostHarness();
-  const dyn = await loadHostPlugin(harness);
-  const sub = {
-    resolveExecutable: async () => 'python',
-    spawn(spec) {
-      const argv = spec.argv || [];
-      const chunks = [];
-      let finish = null;
-      const done = new Promise((r) => { finish = r; });
-      const isProbe = argv[1] === '-c';
-      const isDownload = argv[2] === 'models_download';
-      if (isProbe) { chunks.push('[]\n'); setTimeout(() => finish({ exitCode: 0 }), 0); }
-      if (isDownload) {
-        chunks.push(JSON.stringify({ ok: false, roles: { embed: {
-          role: 'embed', ready: false, status: 'error',
-          error: 'OSError: Max retries exceeded: huggingface.co timed out' } } }) + '\n');
-        setTimeout(() => finish({ exitCode: 1 }), 5);
-      }
-      return {
-        done,
-        terminate() {},
-        wait: async () => {},
-        stdin: { write() {} },
-        collected: {
-          stdout: { readFrom() { const t = chunks.join(''); return { text: t, nextOffset: t.length, lossy: false }; } },
-          stderr: { readFrom() { return { text: '', nextOffset: 0, lossy: false }; } },
-        },
-      };
-    },
-  };
-  const captured = [];
-  const origLog = console.log;
-  const origErr = console.error;
-  const spy = (...a) => { captured.push(a.map(String).join(' ')); };
-  let out = null;
-  console.log = spy;
-  console.error = spy;
-  try {
-    const cmds = [];
-    const services = { subprocess: sub, sandboxPolicy: {}, commands: { register(c) { cmds.push(c); return () => {}; } } };
-    const dctx = {
-      get: (n) => services[n],
-      timeout: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))),
-      tools: { register() { return () => {}; } },
-      commands: services.commands,
-      effect(fn) { const d = fn(); return typeof d === 'function' ? d : () => {}; },
-      on() {},
-      logger: { warn() {}, error() {}, log() {} },
-    };
-    dyn.apply(dctx);
-    out = await cmds[0].handler({ agent: { id: 'D9' }, rawInput: ' setup embed' });
-    await new Promise((r) => setTimeout(r, 220));
-  } finally {
-    console.log = origLog;
-    console.error = origErr;
-  }
-  const consoleText = captured.join('\n');
-  const outText = String((out && out.text) || '');
-  const setupLine = consoleText.split('\n').filter((l) => l.indexOf('/kb setup') >= 0).slice(-1)[0] || '';
-  rep.check('动态半边：/kb setup 失败时控制台带出 roles.<role>.error 的原因',
-    /timed out/.test(setupLine), setupLine.slice(0, 220));
-  rep.check('动态半边：失败输出给镜像开关（KB_HF_MIRROR_FIRST / hf-mirror）',
-    /KB_HF_MIRROR_FIRST=1/.test(setupLine) && /hf-mirror\.com/.test(setupLine), setupLine.slice(0, 240));
-  rep.check('动态半边：/kb setup 的命令返回文本也给镜像开关',
-    /KB_HF_MIRROR_FIRST=1/.test(outText) && /hf-mirror\.com/.test(outText), outText.slice(-160));
 }
 
+// /kb setup 默认执行完整安装，修复入口仍保留。测试只使用隔离的 DSH_HOME。
+delete process.env.KB_PYTHON;
+for (const options of [{}, { noMarker: true }, { exitCode: 1 }, { cancel: true }]) {
+  const { ctx, registered, commands, started, subprocessSpawns } = makeCtx({ ...options, missing: ["torch"] });
+  mod.apply(ctx);
+  const tools = Object.fromEntries(registered.map((t) => [t.name, t]));
+  const setup = () => commands[0].handler({agent: exec.agent, rawInput: " setup"});
+  const first = await tools.kb_ingest.execute({paths: ["demo.pdf"]}, exec);
+  rep.check("缺依赖时先提示 /kb setup", first.setup_required && /\/kb setup/.test(first.note), first.note);
+  await setup();
+  await setup();
+  const during = await tools.kb_zotero.execute({}, exec);
+  rep.check("安装中拦截 Zotero 并复用原任务", during.setup_required && started.length === 1 && during.job_id === started[0].id);
+  const rec = started[0];
+  if (options.cancel) rec.hooks.cancel();
+  const outcome = await rec.hooks.done;
+  const expected = options.cancel ? "killed" : (options.noMarker || options.exitCode ? "failed" : "completed");
+  rep.check("安装进程退出码与验收标志必须同时通过 " + expected, outcome.status === expected, outcome.detail);
+  if (expected === "completed") {
+    rep.check("面板显示包名，隐藏下载网址及凭据", /torch/.test(rec.hooks.readOutput()) && !/secret/.test(rec.hooks.readOutput()));
+    rep.check("启动随包脚本且不重复装插件", subprocessSpawns.length === 1 && /install\.(ps1|sh)/.test(subprocessSpawns[0].join(" ")));
+    const status = await commands[0].handler({agent: exec.agent, rawInput: " status"});
+    rep.check("会话内重新探测依赖，解除门禁", !/缺少 Python 依赖/.test(status.text));
+  } else {
+    const retry = await tools.kb_ingest.execute({paths: ["demo.pdf"]}, exec);
+    rep.check("失败或取消后不入库", retry.setup_required && retry.deferred && /setup/.test(retry.note), retry.note);
+  }
+}
+// 独立脚本结束前、结束后尚未重载、重载后。
+{
+  const ready = structuredClone(probeMissing);
+  ready.roles.embed.ready = true;
+  const state = join(progressDir, "setup-state.json");
+  const before = makeCtx({ probe: ready });
+  mod.apply(before.ctx);
+  const ingest = before.registered.find(t => t.name === "kb_ingest");
+  writeFileSync(state, JSON.stringify({status: "pending", at: Date.now()}));
+  const blocked = await ingest.execute({ paths: ["demo.pdf"] }, exec);
+  rep.check("脚本未验收不入库", blocked.setup_required && /未通过验收/.test(blocked.note));
+  writeFileSync(state, JSON.stringify({status: "restart", at: Date.now()}));
+  const restart = await ingest.execute({ paths: ["demo.pdf"] }, exec);
+  rep.check("脚本刚完成，旧会话提示重启", restart.setup_required && /重开 DSH/.test(restart.note));
+  await new Promise(r => setTimeout(r, 10));
+  const after = makeCtx({ probe: ready });
+  mod.apply(after.ctx);
+  const result = await after.registered.find(t => t.name === "kb_ingest").execute({paths:["demo.pdf"]}, exec);
+  rep.check("重载插件并复查两个模型后放行", result.background === true && !result.setup_required);
+}
+{
+  const both = structuredClone(probeMissing);
+  both.roles.rerank.ready = false;
+  const agree = { askTimed: async () => ({ answers: [{ selected: ["现在下载（推荐）"] }] }) };
+  const {ctx, registered, started, subprocessSpawns} = makeCtx({probe: both, userQuestions: agree});
+  mod.apply(ctx);
+  await registered.find(t => t.name === "kb_ingest").execute({paths:["demo.pdf"]}, exec);
+  const task = started[0];
+  const done = await task.hooks.done;
+  rep.check("首次下载覆盖两个角色", JSON.parse(subprocessSpawns[0][3]).roles.join(",") === "embed,rerank");
+  rep.check("只返回一个模型 ready 不得报成功", done.status === "failed");
+}
+{
+  const both = structuredClone(probeMissing);
+  both.roles.rerank.ready = false;
+  const later = { askTimed: async () => ({ answers: [{ selected: ["先不下载"] }] }) };
+  const {ctx, registered, started} = makeCtx({probe: both, userQuestions: later});
+  mod.apply(ctx);
+  const ingest = registered.find(t => t.name === "kb_ingest");
+  const first = await ingest.execute({paths:["demo.pdf"]}, exec);
+  const second = await ingest.execute({paths:["demo.pdf"]}, exec);
+  rep.check("选择稍后不因再次入库静默下载", first.deferred && second.deferred && !started.length);
+}
+
+// ── ⑦ 交接 P2-1：安装验收门前，fetch/queue 的 ingest=true 也不得写库 ─────────
+{
+  const state = join(progressDir, "setup-state.json");
+  const ready = structuredClone(probeMissing);
+  ready.roles.embed.ready = true;
+  ready.ready = true;
+  writeFileSync(state, JSON.stringify({ status: "restart", at: Date.now() + 60000 }));
+  const { ctx, registered, allSpawns } = makeCtx({ probe: ready });
+  mod.apply(ctx);
+  const tools = Object.fromEntries(registered.map((t) => [t.name, t]));
+  let errFetch = "";
+  try { await tools.kb_fetch.execute({ identifiers: ["10.5555/12345678"], ingest: true }, exec); }
+  catch (e) { errFetch = String(e && e.message || e); }
+  rep.check("P2-1 restart：kb_fetch(ingest=true) 被安装门拦截",
+    /重开 DSH/.test(errFetch), errFetch);
+  rep.check("P2-1 restart：kb_fetch(ingest=true) 没有被送到引擎",
+    !allSpawns.some((argv) => argv.some((x, i) => String(x).endsWith("kb_engine.py") && argv[i + 1] === "fetch")),
+    JSON.stringify(allSpawns.filter((a) => a.some((x) => String(x).endsWith("kb_engine.py")))));
+  writeFileSync(state, JSON.stringify({ status: "pending", at: Date.now() }));
+  let errQueue = "";
+  try { await tools.kb_queue.execute({ action: "run", ingest: true }, exec); }
+  catch (e) { errQueue = String(e && e.message || e); }
+  rep.check("P2-1 pending：kb_queue(run, ingest=true) 被安装门拦截",
+    /未通过验收/.test(errQueue), errQueue);
+  rep.check("P2-1 pending：kb_queue(run, ingest=true) 没有被送到引擎",
+    !allSpawns.some((argv) => argv.some((x, i) => String(x).endsWith("kb_engine.py") && argv[i + 1] === "queue_run")),
+    JSON.stringify(allSpawns.filter((a) => a.some((x) => String(x).endsWith("kb_engine.py")))));
+}
+
+// ── ⑧ 交接 P2-2：完整安装失败 → /kb setup embed 修复成功 → 旧 setupError 被清除且入库恢复 ──
+{
+  const state = join(progressDir, "setup-state.json");
+  writeFileSync(state, JSON.stringify({ status: "pending", at: Date.now() }));
+  const probe = structuredClone(probeMissing);
+  probe.roles.embed.ready = false;
+  probe.roles.rerank.ready = false;
+  probe.ready = false;
+  const { ctx, registered, commands, started, allSpawns } = makeCtx({
+    probe, noMarker: true, missing: [],
+    onDownloadReady() { probe.roles.embed.ready = true; probe.roles.rerank.ready = true; probe.ready = true; },
+  });
+  mod.apply(ctx);
+  const tools = Object.fromEntries(registered.map((t) => [t.name, t]));
+  await commands[0].handler({ agent: exec.agent, rawInput: " setup" });
+  const full = started.find((r) => r.spec.kind === "kb-setup");
+  const fullOutcome = await full.hooks.done;
+  rep.check("P2-2 完整安装失败先留下 old setupError", fullOutcome.status === "failed");
+  let oldError = "";
+  try { await tools.kb_search.execute({ query: "graphene" }, exec); }
+  catch (e) { oldError = String(e && e.message || e); }
+  rep.check("P2-2 失败后工具被旧错误拦截", oldError.length > 0, oldError.slice(0, 120));
+  await commands[0].handler({ agent: exec.agent, rawInput: " setup embed" });
+  const repair = started.filter((r) => r.spec.kind === "kb-setup")[1];
+  const repairOutcome = await repair.hooks.done;
+  rep.check("P2-2 /kb setup embed 修复成功", repairOutcome.status === "completed",
+    JSON.stringify(repairOutcome));
+  let searchAfter = null, searchErr = "";
+  try { searchAfter = await tools.kb_search.execute({ query: "graphene" }, exec); }
+  catch (e) { searchErr = String(e && e.message || e); }
+  rep.check("P2-2 修复成功后旧 setupError 不再拦截检索",
+    searchErr === "" && searchAfter && Array.isArray(searchAfter.results), searchErr || JSON.stringify(searchAfter || {}).slice(0, 120));
+  const ingestAfter = await tools.kb_ingest.execute({ paths: ["demo.pdf"] }, exec);
+  rep.check("P2-2 两模型就绪后 pending 门放行入库（不是再次返回旧错误）",
+    ingestAfter && ingestAfter.job_id === "abcdef123456" && !ingestAfter.setup_required,
+    JSON.stringify(ingestAfter).slice(0, 160));
+  const rec = JSON.parse(readFileSync(state, "utf8"));
+  rep.check("P2-2 修复成功把 pending 晋升为 verified（来源 model-repair）",
+    rec.status === "verified" && rec.source === "model-repair", JSON.stringify(rec));
+  const status = await commands[0].handler({ agent: exec.agent, rawInput: " status" });
+  rep.check("/kb status 显示数据根、库根与模型缓存",
+    /数据根：/.test(status.text) && /库根：/.test(status.text) && /模型缓存：/.test(status.text),
+    status.text.split("\n").filter((l) => /数据根|模型缓存/.test(l)).join(" | "));
+}
+
+// ── ⑨ DSH 插件无 kb_root 时走共享 config.json；显式 kb_root 仍优先 ──
+{
+  const cfg = join(sandbox, "rootcfg", "config.json");
+  mkdirSync(join(sandbox, "rootcfg"), { recursive: true });
+  writeFileSync(cfg, JSON.stringify({ version: 1, data_root: join(sandbox, "shared-data") }), "utf8");
+  const prevCfg = process.env.KB_RAG_CONFIG;
+  process.env.KB_RAG_CONFIG = cfg;
+  try {
+    const ready = structuredClone(probeMissing);
+    ready.roles.embed.ready = true;
+    ready.ready = true;
+    const { ctx, registered, requests, allSpawns } = makeCtx({ probe: ready });
+    mod.apply(ctx);
+    const tools = Object.fromEntries(registered.map((t) => [t.name, t]));
+    await tools.kb_ingest.execute({ paths: ["demo.pdf"] }, exec);
+    const engineReqs = requests.filter((r) => r.command === "ingest");
+    rep.check("DSH 未传 kb_root 时按共享 config.json 的 data_root/kb 写库",
+      engineReqs.length > 0 && engineReqs[0].payload.kb_root === join(sandbox, "shared-data", "kb"),
+      engineReqs[0] && engineReqs[0].payload.kb_root);
+    await tools.kb_ingest.execute({ paths: ["demo.pdf"], kb_root: join(sandbox, "explicit-kb") }, exec);
+    const engineReqs2 = requests.filter((r) => r.command === "ingest");
+    rep.check("DSH 显式 kb_root 仍优先于共享配置",
+      engineReqs2.length > 1 && engineReqs2[engineReqs2.length - 1].payload.kb_root === join(sandbox, "explicit-kb"),
+      engineReqs2[engineReqs2.length - 1] && engineReqs2[engineReqs2.length - 1].payload.kb_root);
+  } finally {
+    if (prevCfg === undefined) delete process.env.KB_RAG_CONFIG; else process.env.KB_RAG_CONFIG = prevCfg;
+  }
+}
+
+// ── ⑩ P3-3 跨会话互斥：模型准备任务与完整安装不能并发写同一模型缓存 ──
+{
+  const probe = structuredClone(probeMissing);
+  probe.roles.embed.ready = false;
+  probe.roles.rerank.ready = false;
+  probe.ready = false;
+  const { ctx, commands, started } = makeCtx({
+    probe,
+    onDownloadReady() { probe.roles.embed.ready = true; probe.roles.rerank.ready = true; probe.ready = true; },
+  });
+  mod.apply(ctx);
+  const execA = { agent: { id: "SA" }, callId: "ca", rootCallId: "ra" };
+  const execB = { agent: { id: "SB" }, callId: "cb", rootCallId: "rb" };
+  await commands[0].handler({ agent: execA.agent, rawInput: " setup embed" });
+  const aCount = started.length;
+  const b = await commands[0].handler({ agent: execB.agent, rawInput: " setup" });
+  rep.check("P3-3 会话 A 修模型时会话 B 的 /kb setup 被挡住（不并发写共享缓存）",
+    aCount === 1 && started.length === 1 && /已有准备任务/.test(b.text),
+    JSON.stringify({ aCount, started: started.length, b: b.text.slice(0, 120) }));
+  await started[0].hooks.done;
+  await new Promise((r) => setTimeout(r, 5));
+  await commands[0].handler({ agent: execB.agent, rawInput: " setup" });
+  rep.check("P3-3 模型准备任务完成后跨会话锁释放，/kb setup 可继续",
+    started.length === 2, started.length);
+  await started[1].hooks.done;
+}
 rep.finish();

@@ -224,6 +224,9 @@ def _check_installer(ctx):
     ctx.check("3 秒探针 + KB_HF_MIRROR_FIRST 决定模型通道",
               "function Test-KbragTcp" in lib and "TimeoutMs = 3000" in lib
               and "KB_HF_MIRROR_FIRST" in lib and "hf-mirror.com" in lib, "")
+    ctx.check("Windows 依赖探测与验收复用同一份含 PIL 的模块清单",
+              'else { $script:KbragDepModules }' in lib
+              and '"PIL"' in next(line for line in lib.splitlines() if '$script:KbragDepModules =' in line), "")
     ctx.check("模型预下载显式 roles=embed+rerank（漏 rerank = 首次 deep 检索再下 1.1 GB）",
               'roles = @("embed", "rerank")' in lib, "")
     ctx.check("install.sh 具备等价能力（python.txt / venv / 双角色 / 3 s 探针）",
@@ -239,6 +242,10 @@ _GENERATED = (
     "scripts/install-codex.ps1",
     "scripts/mcp_smoke.py",
     "scripts/lib/kbrag-common.ps1",
+    "scripts/lib/verify_install.py",
+    "scripts/lib/offline_setup.py",
+    "scripts/lib/requirements-win-py312.lock",
+    "scripts/lib/models.lock.json",
     "scripts/doi_pdf_browser.mjs",
     "scripts/doi_pdf.mjs",
     "scripts/fetch_policy.mjs",

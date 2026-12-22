@@ -2,13 +2,82 @@
 
 
 
-> **发布说明**：npm 上的 `dsh-kb-rag` 此前只发过 **1.6.8**。**1.7.1 是 1.6.8 之后的正式发布版本**，
-> 把四个内部开发批次（证据层 / 真实插图与引用块 / 入库实时进度 / 整理轮）的 1.7.0 功能基线与
-> 1.7.1 补丁一次发全。内部批次名 `1.7.0` / `1.8.0` / `1.8.1` / `1.9.0` 都从未分别发布；
+> **发布说明**：npm 上的 `dsh-kb-rag` 此前只发过 **1.6.8**。**1.7.2 是当前正式发布版本**，在 1.7.1
+> （汇总 1.7.0 功能基线与 1.7.1 补丁）的基础上，加入首次安装/入库体验、统一数据根、模型准备互斥
+> 与交接验收修复。内部批次名 `1.7.0` / `1.8.0` / `1.8.1` / `1.9.0` 都从未分别发布；
 > 下方 `[1.7.0]` 段是功能基线记录。一次升级到位：`SCHEMA_VERSION` 4 → **6**
 > （v5 新增 `figures` 表，v6 为后续纯加法），`PARSER_REV` 始终是 **5**，老库不需要重灌。
-> 安装与升级按 [`docs/INSTALL.md`](docs/INSTALL.md)，升级须知见 [`docs/UPGRADE-1.7.0.md`](docs/UPGRADE-1.7.0.md)。
+> 安装与升级按 [`docs/INSTALL.md`](docs/INSTALL.md)，升级须知见 [`docs/UPGRADE-1.7.2.md`](docs/UPGRADE-1.7.2.md)（更早版本见 [`docs/UPGRADE-1.7.0.md`](docs/UPGRADE-1.7.0.md)）。
 
+
+
+## [1.7.2] — 2026-12-22
+
+本版把 `preview-1.7.2` 的首次安装/入库改造，与 12-20 的隐私/客户端修复、以及交接文档列出的
+未完成项合并。包版本 **1.7.2**，引擎 `VERSION` **3.8.0**；`SCHEMA_VERSION` 仍为 6，`PARSER_REV` 仍为 5。
+
+- **统一默认数据根（新）**：一台电脑默认只维护一份 `kb.sqlite`。共享配置位于
+  `%LOCALAPPDATA%\kb-rag\config.json`（POSIX `${XDG_CONFIG_HOME:-~/.config}/kb-rag/config.json`，可用
+  `KB_RAG_CONFIG` 覆盖），内容 `{"version":1,"data_root":"..."}`；库根为 `<data_root>/kb`，
+  Hugging Face 缓存为 `<data_root>/models/huggingface/hub`。解析优先级：
+  单次 `kb_root` > `KB_RAG_ROOT` > config 的显式 `kb_root` > `<data_root>/kb` > 首次推荐的默认。
+  模型缓存保持 `HF_HUB_CACHE` > `HUGGINGFACE_HUB_CACHE` > `HF_HOME/hub` > config 的
+  `hf_hub_cache` > data_root 布局。旧工作区的 `.kb` 与 `~/.kb-rag` **不自动扫描/合并**，用
+  `kb_root`、`KB_RAG_ROOT` 或配置显式指回即可。新增引擎命令 `root`（`show` / `init` / `ensure` / `set`）。
+  推荐默认：Windows 排除系统盘、剩余≥2 GiB 的固定本地盘里选剩余最大的 → `<盘>:\kb-rag-data`；
+  无合格盘回退 `%LOCALAPPDATA%\kb-rag\data`；POSIX `~/kb-rag-data`。安装器（`-DataRoot` / `--data-root`
+  或交互询问）与 MCP/CLI/DSH 共用同一配置；`/kb status` 显示数据根、库根与模型缓存来源。
+  `kb_fetch` / `kb_queue` 的默认下载目录改为 `<kb_root>/downloads`；SQLite 连接默认 `busy_timeout=30s`
+  （`KB_SQLITE_TIMEOUT` 可调）。
+- **首次使用（来自 preview-1.7.2）**：`/kb setup` 准备独立 Python 环境、依赖、向量与重排模型，并用
+  临时 PDF 做入库/混合检索/重排验收；`/kb setup embed|rerank|all` 仅修复模型。Windows 加速安装版
+  （`-OfflineDir` / `offline/` 兼容参数；71 个随包 wheel + 双模型；PyMuPDF 及其独占依赖 8 个 wheel
+  约 80 MB 在线安装）与安装器失败/幂等/状态账本沿用预览版；加速安装版会忽略 `-NoModels` 并强制验收，
+  避免“模型装好却报跳过且入库被拦”。在线安装会先检测已锁定的 8 个包（满足则跳过），缺失时先走清华镜像、
+  失败切换官方 PyPI，前台显示下载进度、失败原因与重试状态；下载失败保留已装依赖并在重跑时续装。
+  共用依赖 numpy/networkx/pyyaml/packaging 仍保留离线。`scripts/build_offline_bundle.py` 默认不再内置
+  PyMuPDF 及其独占依赖的 8 个 wheel（避免再分发其 AGPL/商业双许可 wheel）；如已确认许可，可加
+  `--include-pymupdf` 构建旧的 79 wheel 完整离线包。
+- **隐私修复：`kb_library` 去掉内置领域分类表**：`DEFAULT_TAXONOMY = {}`；没有
+  `<kb_root>/taxonomy.json` 时全部进 `00-uncategorized`。`taxonomy.json` 的 JSON 语法、
+  顶层/领域结构、`keywords`/`subdomains` 类型现在会校验，坏项不阻断构建但返回
+  `taxonomy_warning`，不再静默回退或把字符串逐字符拆成关键词。ASCII 领域/子领域 slug 统一小写。
+- **客户端固定蓝卡片**：`dsh.client.immediately=true`，引用块样式在 `slots` 检查之前注入，选择器放宽为
+  `[class*="markdown"]`；检索/入库工具卡片改为固定蓝底/蓝条（不再随深色主题变黑）；相关宣传素材同步脱敏。
+- **安装验收门补齐（P2）**：`kb_fetch(ingest=true)`、`kb_queue(action="run", ingest=true)` 与
+  `refreshStale` 的入库都经过 `setupBlock(forIngest=true)`；`pending`/`restart` 窗口不再能旁路写库。
+- **模型修复恢复（P2）**：完整安装失败后，`/kb setup embed|rerank|all` 成功会清除旧 `setupError`；
+  两模型均 ready 且状态仍为 `pending` 时把安装记录晋升为 `verified`（`source=model-repair`）放行入库。
+  `runFullSetup` 因 daemon busy 早退也走统一的失败记录。
+- **最新源码修复（来自 handoff 的 1.7.2 tgz）**：
+  - 入库垃圾闸门：`KB_JUNK_MIN_BYTES`（默认 4096 B）从“解析前直接拒”改为“先解析再判定”。
+    小体积 PDF 有可读正文、含图像/矢量内容或加密时都放行（850 B 的短文献不再被误杀）；只有小且
+    确无正文，或根本打不开时才记 `rejected`（空壳），扫描件仍是 `no text extracted` 的 `error`。
+  - 模型修复状态机加固：`setupError` 绑定 `setup-state.json` 快照，外部写入/取消后旧错误自动失效；
+    仅当状态文件仍是本轮启动时的 `pending` 才用临时文件 + rename 晋升为 `verified`（避免旧任务
+    覆盖新状态）；模型下载就绪后自动用包内 `verify_install.py` 真实验收（无 `--cache`），通过后
+    才放行入库。`models` 只读探测在修复期间也可用（`allowSetupError`）。
+  - 数据根初始化统一：DSH 宿主不再自行用 `statfs` 猜盘或写 `config.json`，无配置时调用引擎
+    `root ensure`（状态查询走 `root show`），共享数据根只由 Python 引擎初始化。引擎
+    `_windows_fixed_drives` 提供盘类型/剩余空间注入缝，`_root_settings` 只在需要时计算推荐根；
+    `cmd_fetch` 的默认下载目录按 `resolve_kb_root` 字符串契约拼接。
+- **抽图与重建（P2/P3）**：`rebuild=true` 只在该 PDF 的 sha256 确实变化时强制重抽图；抽图被预算或
+  `KB_FIG_PER_DOC` 截断后把 `next_page` 与 PDF 指纹写入 `<figures>/<doc_id>/.state.json`，
+  后续 `kb_ingest` 漏图补齐 / `kb_figures(force=false)` 自动从断点续抽（每篇上限是总张数上限，
+  提高 `max_doc` 可继续）。空标题不再留下 ` - `、超长单词也按总文件名≤150 截断、文件名说明改为第一作者。
+- **入库进度**：单文件 / 每篇开始时立刻写 `current`，不再滞后一篇（单文件不再整段显示 0/1 且 current 为空）。
+- **准备任务跨会话互斥**：完整安装与模型下载/修复共享同一进程内准备锁；会话 A 执行 `/kb setup embed|rerank|all` 时，会话 B 的 `/kb setup`（或另一个自动模型下载）不会并发写同一 HF 缓存。模型任务完成/失败/取消后释放。
+- **冒烟临时目录**：`install.ps1` / `install.sh` 优先在 `<DSH_HOME>/kb-rag/tmp` 建引擎冒烟目录（再回退系统 TEMP）；`verify_install.py` 的验收临时目录依次回退 `%DSH_HOME%/kb-rag/tmp`、`~/.dsh/kb-rag/tmp`、cwd 下 `.kb-rag-verify-tmp`，避免受限会话下 `%TEMP%` 不可写导致可选步骤噪声。
+- **旧 Codex PowerShell 安装器**：`scripts/install-codex.ps1` 未传 `-KbRoot` 时读取共享 `config.json` / `KB_RAG_ROOT`，真实安装通过引擎 `root ensure` 写推荐默认（dry-run / doctor 只读不写）。
+- **卸载文档**：明确只删专用 venv / 解释器指针 / 本次的模型缓存仓库，保留收件箱 `inbox/` 与 `offline/`，
+  不再教用户用全局 `pip uninstall` 或整删 `<DSH_HOME>\kb-rag`。
+- **测试**：新增 `s_root_172.py`（数据根、root 命令、MCP/CLI 解析、busy timeout、taxonomy 校验、
+  命名、进度、抽图续抽、rebuild 不重抽）；`s_setup_job.mjs` 补 P2-1/P2-2 与 `/kb status` 数据根断言
+  （66 断言；假 subprocess 补齐 `root` 与 `verify_install.py` 入口）；新增
+  `s_prebuilt_bundle.py`（27 断言：71/79 wheel、8 个在线包、镜像回退、进度/失败原因、缓存续装、
+  通知/安装器/宿主/文档口径）；`s_junk.py` 补小体积有效 PDF 正向回归（850 B → `added`，25 断言）；
+  `s_call_log.py` 的来源标记覆盖 4 处引擎启动（含 `root`）。全量：快速档 **35 套 / 1254 断言**，
+  `--all` **38 套 / 1264 断言**，0 失败。
 
 
 ## [1.7.1] — 2026-12-19

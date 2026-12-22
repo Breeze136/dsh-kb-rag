@@ -44,7 +44,7 @@ import availability                                               # noqa: E402
 import render_app                                                 # noqa: E402
 import render_terminal                                            # noqa: E402
 
-from engine_client import (EngineClient, DEFAULT_KB_ROOT, render_json,
+from engine_client import (EngineClient, DEFAULT_KB_ROOT, default_kb_root, render_json,
                            render_ingest, render_stats, render_fetch, render_async,
                            render_status, render_web, render_library, ENGINE_PATH)
 
@@ -58,7 +58,7 @@ except ImportError:
     raise
 
 
-def _package_version(fallback="1.7.1"):
+def _package_version(fallback="1.7.2"):
     """插件版本：serverInfo.version 必须与 marketplace / plugin 的版本对得上。
 
     候选路径按宿主形态区分（按顺序试，第一个拿到真版本就返回）：
@@ -278,7 +278,7 @@ def _emit(mode, resp, markdown_fn, terminal_fn):
 
 
 def _root(kb_root):
-    return kb_root or DEFAULT_KB_ROOT
+    return kb_root or default_kb_root()
 
 
 def _local_doc_count(db_path):
@@ -688,7 +688,7 @@ async def kb_clear(kb_root: str = "", confirm: bool = False) -> str:
 @_register
 async def kb_fetch(identifiers: list[str], target_dir: str = "", ingest: bool = False,
                    kb_root: str = "", budget_s: float | None = None) -> str:
-    """按 DOI / arXiv ID 把论文 PDF 下载到本地目录（默认 ~/.kb-rag/downloads，可用 target_dir 覆盖）。按标准元标签与公开 API 解析地址，顺序为：arXiv 直连 → 出版商正式版（落地页 citation_pdf_url；在校园网/机构订阅网络下可直接取得订阅版 PDF，无需额外配置）→ 落地页内常见 pdf 链接 → 开放获取兜底（Unpaywall / Crossref）。只做常规抓取，不绕过付费墙、不访问 Sci-Hub、不伪造凭据。ingest=true 时下载完直接入库（增量按 sha256 自动跳过已入库文件，重复调用安全）。下载后不会自动进 Zotero——需要时在 Zotero 里「文件→添加文件」或拖入该目录 PDF 入库。
+    """按 DOI / arXiv ID 把论文 PDF 下载到本地目录（默认 <kb_root>/downloads，可用 target_dir 覆盖）。按标准元标签与公开 API 解析地址，顺序为：arXiv 直连 → 出版商正式版（落地页 citation_pdf_url；在校园网/机构订阅网络下可直接取得订阅版 PDF，无需额外配置）→ 落地页内常见 pdf 链接 → 开放获取兜底（Unpaywall / Crossref）。只做常规抓取，不绕过付费墙、不访问 Sci-Hub、不伪造凭据。ingest=true 时下载完直接入库（增量按 sha256 自动跳过已入库文件，重复调用安全）。下载后不会自动进 Zotero——需要时在 Zotero 里「文件→添加文件」或拖入该目录 PDF 入库。
     落盘结构：<目标目录>/<来源>/<年份>/<标题>__<内容哈希8>.pdf，并在 <目标目录>/manifest.json 维护索引（同一内容自动去重；旧版平铺文件保留原位，首次建索引时标记为 legacy）。
     budget_s：本批总墙钟上限（秒，0=不限；默认取环境变量 KB_BATCH_BUDGET_S）。超预算时剩余条目逐条记为 skipped、reason=budget（计入 deferred），整批仍算跑完——要无人值守跑长批就传它，别让宿主超时把整批掐断。"""
     # 网络环境与 DSH 半边对齐：宿主会告诉引擎当前是校园网还是家宽，从而给出正确的取用提示。
@@ -728,7 +728,7 @@ def _app_note():
 
 def _status_facts():
     """收集状态事实（只读：不拉引擎、不建库，与 1.7.0 的副作用口径一致）。"""
-    root = Path(DEFAULT_KB_ROOT)
+    root = Path(default_kb_root())
     dbs = sorted(p.name for p in root.glob("*.sqlite")) if root.is_dir() else []
     kb = {"path": str(root), "exists": root.is_dir(), "dbs": dbs, "warnings": []}
     # #56 优先 kb.sqlite（引擎固定写这个名）；否则取**最近修改**的那个。
@@ -760,13 +760,13 @@ def _status_facts():
     if different:
         n_cwd = _local_doc_count(cwd_db)
         kb["warnings"].append(
-            "当前工作目录下还有另一个库：%s（%s 文档）。DSH 插件半边默认用**这一个**，"
-            "而本服务默认用上面的那个 —— 不显式传 kb_root 时两者读的不是同一批文献。"
+            "当前工作目录下还有一个旧库：%s（%s 文档）。1.7.2 起 DSH/MCP 默认都用共享数据根（上面的路径），"
+            "不会自动扫描它；若想继续用旧库，请显式传 kb_root，或设 KB_RAG_ROOT / config.json 的 kb_root。"
             % (cwd_db, "?" if n_cwd is None else n_cwd))
     elif not dbs:
         kb["warnings"].append(
-            "默认根目录没有库文件：如果你在 DSH 侧入库过，库在**工作区/.kb** 下，"
-            "两条交付面默认不是同一个库 —— 请显式传 kb_root 或设 KB_RAG_ROOT。")
+            "默认共享数据根没有库文件：1.7.2 起 DSH/MCP 共用同一份 config.json。"
+            "如果你在旧版的工作区 .kb 入库过，请显式传 kb_root，或设 KB_RAG_ROOT / config.json 的 kb_root 指回旧库。")
     return {
         "kind": "mcp_status",
         "python": CAPABILITIES.get("python"),

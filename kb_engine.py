@@ -42,7 +42,7 @@ from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "3.7.6"
+VERSION = "3.8.0"
 # 来源声明里指向的仓库地址：用户点 "kb-rag" 就能跳到项目主页。
 KB_REPO_URL = "https://github.com/Breeze136/dsh-kb-rag"   # 1.8.0：真实插图（figures 表 / figures 命令 / 检索结果挂图）
 SUPPORTED_EXTS = {".pdf", ".txt", ".md", ".markdown", ".docx"}
@@ -404,7 +404,7 @@ _REF_YEAR_TOKEN_RE = re.compile(r"\b(?:18|19|20)\d{2}[a-z]?\b")
 _REF_ETAL_RE = re.compile(r"\bet\s+al\.?\b")
 _REF_JOURNAL_RE = re.compile(
     r"\b(?:Nature|Science|Phys\.|Phys\s+Rev|Appl\.|J\.|Chem\.|Rev\.|Adv\.|Nano\s+Lett|"
-    r"Ferroelectrics|Carbon|ACS\s+Nano|PRB|PRL)\b")
+    r"Carbon|ACS\s+Nano|PRB|PRL)\b")
 _REF_SIGNAL_RE = re.compile(
     r"\b(?:18|19|20)\d{2}[a-z]?\b|\bet\s+al\.?\b|&\s+[A-Z]|\bdoi:|\bvol\.|\bpp\.|"
     r"\bProc\.|\bJ\.\s*[A-Z]|\bPhys\.|\bChem\.|\bNature\b|\bScience\b|\bAppl\.|\bRev\.")
@@ -1679,11 +1679,15 @@ def _creation_year(pdf_meta):
 
 
 def connect(kb_root):
-    root = Path(os.path.expanduser(str(kb_root)))
+    root = Path(os.path.expanduser(str(kb_root if kb_root not in (None, "") else resolve_kb_root(None))))
     root.mkdir(parents=True, exist_ok=True)
     db_file = root / "kb.sqlite"
     created = not db_file.exists()
-    db = sqlite3.connect(str(db_file))
+    try:
+        timeout = max(0.0, float(os.environ.get("KB_SQLITE_TIMEOUT", "30") or 30))
+    except (TypeError, ValueError):
+        timeout = 30.0
+    db = sqlite3.connect(str(db_file), timeout=timeout)
     db.row_factory = sqlite3.Row
     # 库级元信息（key/value）：目前只存 embed = {model, dim}。用 IF NOT EXISTS 建表，
     # 不需要升 SCHEMA_VERSION，也不会动老库的数据。
@@ -1720,6 +1724,325 @@ def _log(msg):
         print(msg, file=sys.stderr, flush=True)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------- data root / shared paths
+#
+# One machine keeps one default kb.sqlite and one model cache.  The shared
+# pointer lives in the user configuration directory (not in a workspace), so
+# DSH, MCP and CLI resolve the same files:
+#
+#   %LOCALAPPDATA%\kb-rag\config.json          (Windows)
+#   ${XDG_CONFIG_HOME:-~/.config}/kb-rag/config.json  (POSIX; macOS uses ~/.config)
+#
+# Priority for the KB root:
+#   explicit kb_root > KB_RAG_ROOT > config.kb_root > <config.data_root>\kb > recommended default
+# Priority for the Hugging Face cache:
+#   HF_HUB_CACHE > HUGGINGFACE_HUB_CACHE > HF_HOME/hub > config.hf_hub_cache
+#   > <config.data_root>\models\huggingface\hub
+#
+# A missing config is created lazily by the first real engine command (and by
+# MCP/DSH startup) using the recommended data root.  `root show` never writes.
+# Existing workspace `.kb` directories are deliberately not scanned or merged;
+# old users keep access through kb_root / KB_RAG_ROOT / config.kb_root.
+
+ROOT_CONFIG_VERSION = 1
+_ROOT_CONFIG_FIELDS = ("data_root", "kb_root", "hf_hub_cache")
+
+
+def _root_config_path():
+    override = str(os.environ.get("KB_RAG_CONFIG") or "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "kb-rag" / "config.json"
+    xdg = str(os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    base = Path(os.path.expanduser(xdg)) if xdg else Path.home() / ".config"
+    return base / "kb-rag" / "config.json"
+
+
+def _windows_fixed_drives(platform=None, drive_type=None, disk_usage=None, is_dir=None):
+    """Return [(root, free_bytes)] for fixed local drives on Windows.
+
+    Kept as a tiny seam: tests on non-Windows (or on a machine with no spare
+    drive) can inject the drive-type/usage probes instead of touching real
+    disks. Production callers pass nothing and use the Win32 drive type.
+    """
+    plat = sys.platform if platform is None else platform
+    if plat != "win32":
+        return []
+    out = []
+    if drive_type is None:
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+            kernel32.GetDriveTypeW.restype = ctypes.c_uint
+            drive_type = kernel32.GetDriveTypeW
+        except Exception:
+            return []
+    usage = disk_usage or shutil.disk_usage
+    isdir = is_dir or os.path.isdir
+    DRIVE_FIXED = 3
+    for code in range(ord("A"), ord("Z") + 1):
+        root = "%s:\\" % chr(code)
+        try:
+            if drive_type(root) != DRIVE_FIXED:
+                continue
+            if not isdir(root):
+                continue
+            free = usage(root).free
+            if free >= 2 * 1024 ** 3:
+                out.append((root, int(free)))
+        except Exception:
+            continue
+    return out
+
+
+def _recommended_data_root():
+    """Recommended default data root (Windows: largest non-system fixed drive)."""
+    if sys.platform == "win32":
+        system_drive = (os.environ.get("SystemDrive") or "C:").strip().rstrip("\\/").rstrip(":").lower() + ":"
+        candidates = [(root, free) for root, free in _windows_fixed_drives()
+                      if root.rstrip("\\/").lower() != system_drive
+                      and int(free) >= 2 * 1024 ** 3]
+        if candidates:
+            # Deterministic tie-break: larger free space, then drive letter.
+            root, _free = max(candidates, key=lambda item: (item[1], item[0].lower()))
+            return Path(root) / "kb-rag-data"
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "kb-rag" / "data"
+    return Path.home() / "kb-rag-data"
+
+
+def _load_root_config():
+    """Return (config_dict, exists, error_message).  Invalid files are reported, never fatal."""
+    path = _root_config_path()
+    if not path.exists():
+        return {}, False, ""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise ValueError("top-level JSON must be an object")
+        ver = raw.get("version", ROOT_CONFIG_VERSION)
+        if isinstance(ver, bool) or ver != ROOT_CONFIG_VERSION:
+            raise ValueError("unsupported version %r (expected %d)" % (ver, ROOT_CONFIG_VERSION))
+        return raw, True, ""
+    except Exception as exc:                                  # noqa: BLE001
+        return {}, True, "%s: %s" % (type(exc).__name__, exc)
+
+
+def _write_root_config(cfg):
+    path = _root_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"version": ROOT_CONFIG_VERSION}
+    for key in _ROOT_CONFIG_FIELDS:
+        value = cfg.get(key)
+        if isinstance(value, str) and value.strip():
+            payload[key] = value.strip()
+    tmp = path.with_name(path.name + ".tmp-%d" % os.getpid())
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    os.replace(str(tmp), str(path))
+    return payload
+
+
+def _root_path_value(raw, base_dir=None):
+    """Normalise a path from config/request; empty or non-string -> ''."""
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    p = Path(os.path.expanduser(raw.strip()))
+    if not p.is_absolute():
+        p = Path(base_dir or Path.cwd()) / p
+    return str(p.resolve())
+
+
+def _root_settings(explicit_kb_root=None, auto_init=False):
+    """Resolve config, data root, KB root and HF cache without side effects unless auto_init."""
+    if explicit_kb_root is not None and not isinstance(explicit_kb_root, str):
+        raise TypeError("kb_root must be a string path")
+    cfg_path = _root_config_path()
+    cfg, exists, err = _load_root_config()
+    warnings = []
+    created = False
+    if err:
+        warnings.append("配置文件无法解析，未覆盖该文件，按未配置处理：" + err)
+    if not exists:
+        if auto_init:
+            try:
+                _write_root_config({"data_root": str(_recommended_data_root())})
+                created = True
+                cfg, exists, err = _load_root_config()
+            except Exception as exc:                          # noqa: BLE001
+                warnings.append("无法写入配置文件，使用推荐默认值：" + "%s: %s" % (type(exc).__name__, exc))
+    data_root_cfg = _root_path_value(cfg.get("data_root"), cfg_path.parent) if cfg else ""
+    recommended = None
+
+    def recommended_root():
+        # Existing configs must not probe every drive just to report a fallback
+        # that is not used. Compute the recommendation only when needed.
+        nonlocal recommended
+        if recommended is None:
+            recommended = str(_recommended_data_root())
+        return recommended
+
+    data_root = data_root_cfg or recommended_root()
+    data_root_source = "config:data_root" if data_root_cfg else "recommended"
+
+    explicit = str(explicit_kb_root).strip() if isinstance(explicit_kb_root, str) else ""
+    env_root = str(os.environ.get("KB_RAG_ROOT") or "").strip()
+    if explicit:
+        kb_root, kb_root_source = _root_path_value(explicit), "explicit"
+    elif env_root:
+        kb_root, kb_root_source = _root_path_value(env_root), "env:KB_RAG_ROOT"
+    elif cfg and _root_path_value(cfg.get("kb_root"), cfg_path.parent):
+        kb_root, kb_root_source = _root_path_value(cfg.get("kb_root"), cfg_path.parent), "config:kb_root"
+    elif data_root_cfg:
+        kb_root, kb_root_source = str(Path(data_root_cfg) / "kb"), "config:data_root"
+    else:
+        kb_root, kb_root_source = str(Path(data_root) / "kb"), "recommended"
+
+    env_hub = (os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE") or "").strip()
+    env_home = str(os.environ.get("HF_HOME") or "").strip()
+    if env_hub:
+        hf_hub_cache = _root_path_value(env_hub)
+        hf_source = "env:HF_HUB_CACHE" if (os.environ.get("HF_HUB_CACHE") or "").strip() else "env:HUGGINGFACE_HUB_CACHE"
+    elif env_home:
+        hf_hub_cache = str(Path(_root_path_value(env_home)) / "hub")
+        hf_source = "env:HF_HOME"
+    elif cfg and _root_path_value(cfg.get("hf_hub_cache"), cfg_path.parent):
+        hf_hub_cache = _root_path_value(cfg.get("hf_hub_cache"), cfg_path.parent)
+        hf_source = "config:hf_hub_cache"
+    elif data_root_cfg:
+        hf_hub_cache = str(Path(data_root_cfg) / "models" / "huggingface" / "hub")
+        hf_source = "config:data_root"
+    else:
+        hf_hub_cache = str(Path(recommended_root()) / "models" / "huggingface" / "hub")
+        hf_source = "recommended"
+
+    return {
+        "config_path": str(cfg_path),
+        "config_exists": exists,
+        "config": cfg or None,
+        "config_error": err or None,
+        "created": created,
+        "data_root": data_root,
+        "data_root_source": data_root_source,
+        "recommended_data_root": recommended,
+        "kb_root": kb_root,
+        "kb_root_source": kb_root_source,
+        "hf_hub_cache": hf_hub_cache,
+        "hf_hub_cache_source": hf_source,
+        "warnings": warnings,
+    }
+
+
+def _apply_model_cache_env():
+    """Pin HF_HUB_CACHE to the configured data root before hub/sentence-transformers import.
+
+    Explicit env vars always win.  With no config (e.g. a legacy caller or an
+    import-only test) nothing is written and huggingface_hub's own default stands.
+    """
+    if any((os.environ.get(k) or "").strip() for k in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME")):
+        return
+    settings = _root_settings(auto_init=False)
+    if settings["hf_hub_cache_source"].startswith("config:"):
+        os.environ["HF_HUB_CACHE"] = settings["hf_hub_cache"]
+
+
+def resolve_kb_root(explicit=None, auto_init=True):
+    """Single source of truth for the default KB root used by every command."""
+    settings = _root_settings(explicit_kb_root=explicit, auto_init=auto_init)
+    return settings["kb_root"]
+
+
+def _ensure_root_runtime():
+    """Called once by CLI/MCP daemons: create the shared pointer if missing, then pin cache env."""
+    settings = _root_settings(auto_init=True)
+    _apply_model_cache_env()
+    return settings
+
+
+def cmd_root(req):
+    """Inspect or edit the shared data-root pointer (show / init / ensure / set)."""
+    action = str((req or {}).get("action") or "show").strip().lower()
+    cfg_path = _root_config_path()
+    requested = (req or {}).get("data_root")
+    if action == "show":
+        info = _root_settings(auto_init=False)
+        info["ok"] = True
+        return info
+    if action in ("init", "ensure"):
+        cfg, exists, err = _load_root_config()
+        if exists and err:
+            return {"ok": False, "error": "配置文件无法解析，未覆盖：" + err,
+                    "config_path": str(cfg_path), **_root_settings(auto_init=False)}
+        if exists:
+            info = _root_settings(auto_init=False)
+            info.update({"ok": True, "created": False})
+            info["note"] = "已存在配置，未修改。"
+            return info
+        if action == "init" and req.get("interactive") is True and not requested and sys.stdin.isatty():
+            rec = str(_recommended_data_root())
+            try:
+                sys.stderr.write("数据根 [直接回车使用 %s]：" % rec)
+                sys.stderr.flush()
+                answer = sys.stdin.readline().strip()
+                if answer:
+                    requested = answer
+            except Exception:
+                requested = None
+        if (req or {}).get("data_root") is not None and not (isinstance(requested, str) and requested.strip()):
+            return {"ok": False, "error": "data_root 必须是非空路径"}
+        chosen = _root_path_value(requested) if requested else str(_recommended_data_root())
+        try:
+            cfg_new = _write_root_config({"data_root": chosen})
+        except Exception as exc:                              # noqa: BLE001
+            return {"ok": False, "error": "写入配置失败：%s: %s" % (type(exc).__name__, exc),
+                    "config_path": str(cfg_path)}
+        info = _root_settings(auto_init=False)
+        info.update({"ok": True, "created": True, "config": cfg_new})
+        info["note"] = "已写入共享数据根配置：" + info["data_root"]
+        return info
+    if action == "set":
+        if not isinstance(req, dict) or not any(k in req for k in _ROOT_CONFIG_FIELDS):
+            return {"ok": False, "error": "root set 至少需要 data_root / kb_root / hf_hub_cache 之一"}
+        cfg, exists, err = _load_root_config()
+        if exists and err:
+            return {"ok": False, "error": "配置文件无法解析，未覆盖：" + err,
+                    "config_path": str(cfg_path)}
+        new_cfg = dict(cfg or {})
+        changed = []
+        for key in _ROOT_CONFIG_FIELDS:
+            if key not in req:
+                continue
+            value = req.get(key)
+            if value is None or (isinstance(value, str) and not value.strip()):
+                if key in new_cfg:
+                    new_cfg.pop(key, None)
+                    changed.append(key)
+                continue
+            if not isinstance(value, str):
+                return {"ok": False, "error": "%s 必须是字符串路径" % key}
+            new_cfg[key] = _root_path_value(value)
+            changed.append(key)
+        if "data_root" not in new_cfg:
+            new_cfg["data_root"] = str(_recommended_data_root())
+        try:
+            saved = _write_root_config(new_cfg)
+        except Exception as exc:                              # noqa: BLE001
+            return {"ok": False, "error": "写入配置失败：%s: %s" % (type(exc).__name__, exc),
+                    "config_path": str(cfg_path)}
+        info = _root_settings(auto_init=False)
+        info.update({"ok": True, "created": not exists, "saved": saved, "changed": changed})
+        info["note"] = ("已更新：" + "、".join(changed)) if changed else "没有改动。"
+        return info
+    return {"ok": False, "error": "未知 root action：%s（支持 show / init / ensure / set）" % action,
+            "config_path": str(cfg_path)}
+
+
+# No import-time env mutation: `root show` must report the caller's real env.
+# Model loaders / CLI main / MCP daemon call `_apply_model_cache_env()` at runtime.
 
 
 def _migrate(db, created):
@@ -2452,6 +2775,7 @@ def get_embedder():
         return _EMBEDDER
     if _EMBED_ERR is not None and not _retry_due(_EMBED_ERR_AT):
         return None
+    _apply_model_cache_env()
     name = os.environ.get("KB_EMBED_MODEL", "BAAI/bge-small-zh-v1.5")
 
     def _build(**dkw):
@@ -2557,6 +2881,7 @@ def get_reranker():
         return _RERANKER
     if _RERANK_ERR is not None and not _retry_due(_RERANK_ERR_AT):
         return None
+    _apply_model_cache_env()
     name = os.environ.get("KB_RERANK_MODEL", "BAAI/bge-reranker-base")
     try:  # already cached locally?
         from sentence_transformers import CrossEncoder
@@ -2760,7 +3085,7 @@ def _defer_entry(entry, budget, reason="budget"):
 def cmd_ingest(req):
     _REL_CENTROID.clear()
     t0 = time.time()
-    kb_root = req.get("kb_root") or ".kb"
+    kb_root = resolve_kb_root(req.get("kb_root"))
     force = bool(req.get("force"))
     metadata_only = bool(req.get("metadata_only"))   # 只刷新元数据：不重切块、不重嵌入
     rebuild = bool(req.get("rebuild"))               # 按库内现有路径原地重灌全部文档
@@ -2863,6 +3188,9 @@ def cmd_ingest(req):
                 if not f.is_file() or f.suffix.lower() not in SUPPORTED_EXTS:
                     continue
                 current_name[0] = f.name
+                # 立刻把“当前处理的是哪一篇”写给轮询方：以前只在每篇结束时写，
+                # 单文件入库整段停在 0/1 且 current 为空，看起来像卡死。
+                _prog()
                 # 总预算已用尽：本条与后面所有条目一律「跳过并记录」，不再读内容、不再嵌向量。
                 # 判据放在**每一条之前**（而不是只在批首），是因为真正拖死无人值守的是
                 # 「前 20 篇正常、第 21 篇一张扫描件卡 10 分钟」—— 必须能中途中止。
@@ -3073,8 +3401,8 @@ def _ingest_figures_if_missing(db, doc_id, f, totals):
     if not KB_FIG_INGEST or f.suffix.lower() != ".pdf":
         return 0
     try:
-        if db.execute("SELECT 1 FROM figures WHERE doc_id = ? LIMIT 1", (doc_id,)).fetchone():
-            return 0
+        # extract_figures 自己区分：已有且已完成 → skipped；上次 truncated → 从 next_page 续抽。
+        # 这里不能再用“有一行就 return”挡住续抽（被预算截断的长文档会永远补不齐）。
         st = extract_figures(db, doc_id, f)
         n = int(st.get("added") or 0)
         if n:
@@ -3094,8 +3422,9 @@ def _ingest_figures_if_missing(db, doc_id, f, totals):
 #   ① 正文极短（< KB_JUNK_MIN_CHARS，默认 400 字符）——一页式摘要/短讯也远超它；
 #   ② 命中错误页特征串（access denied / not a bot / just a moment / 人机验证…），
 #      且页数未知或 ≤1（多页正文里偶然出现 "forbidden" 不算）。
-# 另有一条独立闸门：PDF 体积 < KB_JUNK_MIN_BYTES（默认 4096 B）直接判空壳，连解析都不做
-# （实测那种壳 404 B、解析只花 23 ms，但进去就是一条垃圾文档，标题叫 "Access Denied"）。
+# 小体积是进一步检查的条件，而不是单独判死的依据：PDF < KB_JUNK_MIN_BYTES
+# （默认 4096 B）也先走一次解析；有正文就继续正常判定/索引，只有小且确实没有
+# 可读正文（或根本无法打开）才判空壳。加密、扫描件、解析异常保留原有分类。
 # 关掉：KB_INGEST_JUNK=0（急着灌库时）；调阈值：KB_JUNK_MIN_CHARS / KB_JUNK_MIN_BYTES。
 KB_JUNK_GATE = os.environ.get("KB_INGEST_JUNK", "1").strip().lower() not in (
     "0", "false", "off", "no")
@@ -3120,13 +3449,58 @@ _JUNK_WEAK_RE = re.compile(
     re.I)
 
 
-def _shell_reason(f, size):
-    """PDF 体积小到不可能有正文 → 空壳理由；否则 None。解析之前就能判，省一次读。"""
+def _shell_reason(f, size, text=None, pdf_meta=None):
+    """小体积 PDF 解析后的空壳判定；体积本身不再足以拒绝。
+
+    text=None 表示尚未检查正文（旧调用只给 size 时必须放行）；
+    解析后传 text 与 pdf_meta：有正文/有非文本内容/加密都不判空壳。
+    """
     if not KB_JUNK_GATE or Path(str(f)).suffix.lower() != ".pdf":
         return None
-    if size and size < KB_JUNK_MIN_BYTES:
-        return "空壳 PDF（%d B < %d B，无正文）" % (size, KB_JUNK_MIN_BYTES)
-    return None
+    if not size or size >= KB_JUNK_MIN_BYTES or text is None:
+        return None
+    if str(text).strip():
+        return None
+    if isinstance(pdf_meta, dict) and (pdf_meta.get("_has_nontext") or pdf_meta.get("_encrypted")):
+        return None
+    if isinstance(pdf_meta, dict) and pdf_meta.get("_unopenable"):
+        return "空壳 PDF（%d B < %d B，无法解析出正文）" % (size, KB_JUNK_MIN_BYTES)
+    return "空壳 PDF（%d B < %d B，无正文）" % (size, KB_JUNK_MIN_BYTES)
+
+
+def _small_pdf_unopenable(f):
+    """小 PDF 的 read_document 抛错后，区分“根本打不开的伪壳”与加密/其它解析异常。"""
+    try:
+        import fitz
+        doc = fitz.open(str(f))
+        doc.close()
+        return False
+    except Exception:                                           # noqa: BLE001
+        return True
+
+
+def _small_pdf_has_nontext(f):
+    """有效小 PDF 无文本层时，检查是否其实是有图/矢量的扫描件。"""
+    try:
+        import fitz
+        doc = fitz.open(str(f))
+        try:
+            for page in doc:
+                try:
+                    if page.get_images(full=True):
+                        return True
+                except Exception:                               # noqa: BLE001
+                    pass
+                try:
+                    if page.get_drawings():
+                        return True
+                except Exception:                               # noqa: BLE001
+                    pass
+            return False
+        finally:
+            doc.close()
+    except Exception:                                           # noqa: BLE001
+        return True
 
 
 def _junk_reason(text, title, pdf_meta):
@@ -3188,6 +3562,7 @@ def _ingest_file(db, f, force, files, totals, meta=None):
         key = str(f.resolve())
         row = db.execute("SELECT id, sha256, title, authors, year, journal, doi, doc_type, "
                          "publisher, zotero_key FROM docs WHERE path = ?", (key,)).fetchone()
+        content_changed = row is None or row["sha256"] != sha
         if row is not None and row["sha256"] == sha and not force:
             n = db.execute(
                 "SELECT COUNT(*) AS n FROM chunks WHERE doc_id = ?", (row["id"],)).fetchone()["n"]
@@ -3222,19 +3597,9 @@ def _ingest_file(db, f, force, files, totals, meta=None):
             totals["skipped"] += 1
             files.append(entry)
             return
-        # 空壳闸门（解析之前）：下行失败留下的 404 壳没有任何正文可读，直接拒绝入库。
-        # 已入库的同内容文件走上面的 skip 分支（不改存量），这里只管新内容。
-        shell = _shell_reason(f, len(data))
-        if shell:
-            totals["rejected"] = totals.get("rejected", 0) + 1
-            entry.update({"status": "rejected", "reason": shell})
-            # force 重灌到一篇历史垃圾：顺手把旧行清掉，否则"报告说拒绝、库还在"。
-            if row is not None:
-                _delete_doc_rows(db, row["id"])
-                entry["removed"] = True
-            entry["ms"] = round((time.time() - t0) * 1000)
-            files.append(entry)
-            return
+        # 小体积只是“需要进一步检查”的条件；已有正文的小 PDF 不再在解析前被误拒。
+        small_pdf = bool(KB_JUNK_GATE and f.suffix.lower() == ".pdf"
+                         and len(data) < KB_JUNK_MIN_BYTES)
         dup = db.execute("SELECT id, path FROM docs WHERE sha256 = ? AND path != ?",
                          (sha, key)).fetchone()
         if dup is not None and not force:  # same content already indexed elsewhere
@@ -3280,9 +3645,33 @@ def _ingest_file(db, f, force, files, totals, meta=None):
             totals["vectors"] += n_vec
             files.append(entry)
             return
-        text, pdf_meta = read_document(f)
-        if not text.strip():
-            raise ValueError("no text extracted")
+        reject_reason = None
+        text, pdf_meta = "", None
+        try:
+            text, pdf_meta = read_document(f)
+        except Exception:
+            if small_pdf and _small_pdf_unopenable(f):
+                reject_reason = _shell_reason(f, len(data), "", {"_unopenable": True})
+            else:
+                raise
+        if reject_reason is None and not text.strip():
+            if small_pdf:
+                if not isinstance(pdf_meta, dict):
+                    pdf_meta = {}
+                pdf_meta["_has_nontext"] = _small_pdf_has_nontext(f)
+                reject_reason = _shell_reason(f, len(data), text, pdf_meta)
+            if reject_reason is None:
+                raise ValueError("no text extracted")
+        if reject_reason:
+            totals["rejected"] = totals.get("rejected", 0) + 1
+            entry.update({"status": "rejected", "reason": reject_reason})
+            # force 重灌到一篇历史垃圾：顺手把旧行清掉，否则"报告说拒绝、库还在"。
+            if row is not None:
+                _delete_doc_rows(db, row["id"])
+                entry["removed"] = True
+            entry["ms"] = round((time.time() - t0) * 1000)
+            files.append(entry)
+            return
         title, authors, year, journal, doi = extract_meta(f, text, pdf_meta)
         zotero_key = None
         if meta:  # authoritative metadata override (e.g. Zotero)
@@ -3373,7 +3762,7 @@ def _ingest_file(db, f, force, files, totals, meta=None):
             # force 只在"这份 PDF 内容变了"（status == updated）时传：
             # 换了版本却不重抽，库里会继续显示旧 PDF 的图（图与正文对不上，比没图更糟）；
             # 而 rebuild=true / 普通重复入库不该无条件重抽——图没变，白花 0.2–3 s/篇。
-            _figst = extract_figures(db, doc_id, f, force=(status == "updated"))
+            _figst = extract_figures(db, doc_id, f, force=(status == "updated" and content_changed))
             entry["figures"] = _figst.get("added", 0)
             totals["figures"] = totals.get("figures", 0) + _figst.get("added", 0)
             if _figst.get("error"):
@@ -3430,7 +3819,7 @@ def _fig_kb_root(db):
             return Path(str(row[2])).resolve().parent
     except Exception:                                       # noqa: BLE001
         pass
-    return Path(".kb").resolve()
+    return Path(resolve_kb_root(None)).resolve()
 
 
 def _fig_blocks(page):
@@ -3629,10 +4018,59 @@ def _fig_render(page, rect, dest, stem):
     return {"path": path, "w": img.size[0], "h": img.size[1], "bytes": len(data)}
 
 
+def _fig_pdf_signature(pdf):
+    try:
+        st = Path(pdf).stat()
+        return {"pdf_size": int(st.st_size), "pdf_mtime_ns": int(st.st_mtime_ns)}
+    except OSError:
+        return {}
+
+
+def _load_fig_state(dest, doc_id, pdf):
+    """读取 <figures/doc_id>/.state.json；文件、doc_id 或 PDF 指纹不匹配时返回 None。"""
+    try:
+        path = Path(dest) / ".state.json"
+        if not path.is_file():
+            return None
+        st = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(st, dict) or st.get("version") != 1:
+            return None
+        if int(st.get("doc_id") or 0) != int(doc_id):
+            return None
+        sig = _fig_pdf_signature(pdf)
+        if not sig or st.get("pdf_size") != sig["pdf_size"] or st.get("pdf_mtime_ns") != sig["pdf_mtime_ns"]:
+            return None
+        return st
+    except Exception:                                         # noqa: BLE001
+        return None
+
+
+def _figures_incomplete(db, doc_id, pdf_path):
+    """这篇是否有可续抽的截断状态（与 extract_figures 使用同一指纹校验）。"""
+    try:
+        pdf = Path(str(pdf_path))
+        if pdf.suffix.lower() != ".pdf" or not pdf.exists():
+            return False
+        dest = _fig_kb_root(db) / "figures" / str(int(doc_id))
+        st = _load_fig_state(dest, doc_id, pdf)
+        return bool(st and st.get("truncated") and not st.get("done"))
+    except Exception:                                         # noqa: BLE001
+        return False
+
+
 def extract_figures(db, doc_id, pdf_path, force=False, budget_s=None, max_doc=None):
-    """从一篇 PDF 抽插图写进 figures 表。返回统计 dict；任何失败都不抛（配图不该拖垮入库）。"""
+    """从一篇 PDF 抽插图写进 figures 表。返回统计 dict；任何失败都不抛（配图不该拖垮入库）。
+
+    预算/每篇上限截断后，在 `<figures>/<doc_id>/.state.json` 记录 next_page 与 PDF
+    指纹。force=false 的后续调用（包括入库时的漏图补齐和 kb_figures）会从 next_page 续抽，
+    不再因为“表里已有几行”就整篇跳过。max_doc 是该篇的**总张数上限**；被它截断后要传更大的
+    max_doc 才能继续，预算截断则可用默认参数反复续抽。
+    """
     t0 = time.time()
     stats = {"added": 0, "skipped": 0, "truncated": False, "pages": 0, "ms": 0}
+    doc = None
+    _have_sp = False
+    _sp = None
     try:
         pdf = Path(str(pdf_path))
         if pdf.suffix.lower() != ".pdf" or not pdf.exists():
@@ -3640,21 +4078,20 @@ def extract_figures(db, doc_id, pdf_path, force=False, budget_s=None, max_doc=No
             return stats
         has = db.execute("SELECT COUNT(*) AS n FROM figures WHERE doc_id = ?",
                          (doc_id,)).fetchone()["n"]
-        if has and not force:
+        root = _fig_kb_root(db)
+        dest = root / "figures" / str(int(doc_id))
+        prev_state = _load_fig_state(dest, doc_id, pdf) if has and not force else None
+        resuming = bool(has and not force and prev_state and prev_state.get("truncated")
+                        and not prev_state.get("done"))
+        if has and not force and not resuming:
             stats["skipped"] = has
+            stats["ms"] = round((time.time() - t0) * 1000)
             return stats
         import pymupdf as fitz
         budget = KB_FIG_BUDGET_S if budget_s is None else float(budget_s)
         cap = KB_FIG_PER_DOC if max_doc is None else int(max_doc)
-        root = _fig_kb_root(db)
-        dest = root / "figures" / str(int(doc_id))
         # 注意顺序：先 fitz.open（坏文件/被外部替换的 PDF 会在这里抛），再删旧行。
-        # 旧实现先 DELETE 后 open，异常被 except 吞掉、调用方 cmd_figures 末尾的 commit()
-        # 把删除落实 → 索引被清空而磁盘图成孤儿（实测见 _e2e/probes/p4_figures.py 用例⑫）。
         doc = fitz.open(str(pdf))
-        # 用 SAVEPOINT 圈住本次抽取的写入：旧实现在 except 里直接 `db.rollback()`，
-        # 会把**调用方（入库）未提交的正文/chunks/向量一起回滚** —— 实测 2026-12-07：
-        # `kb_ingest` 返回 added=2 但库里一行没有（同一连接 total_changes=85，SELECT 仍旧值）。
         _sp = "fig_sp_%d" % (int(time.time() * 1000) % 1000000000)
         try:
             db.execute("SAVEPOINT " + _sp)
@@ -3663,11 +4100,31 @@ def extract_figures(db, doc_id, pdf_path, force=False, budget_s=None, max_doc=No
             _have_sp = False
         if force:
             db.execute("DELETE FROM figures WHERE doc_id = ?", (doc_id,))
+            existing_count = 0
+            start_page = 0
+            limit_rows = cap
+        elif resuming:
+            existing_count = int(has)
+            start_page = max(0, int(prev_state.get("next_page") or 0))
+            limit_rows = max(0, cap - existing_count)
+        else:
+            existing_count = int(has)                 # 正常为 0（has>0 的 force=false 分支已上面返回）
+            start_page = 0
+            limit_rows = cap
         rows = []
-        try:
-            for pno in range(len(doc)):
-                if time.time() - t0 > budget or len(rows) >= cap:
-                    stats["truncated"] = True
+        stopped = None
+        next_page = start_page
+        if resuming and limit_rows <= 0:
+            stopped = "cap"
+        else:
+            for pno in range(start_page, len(doc)):
+                if time.time() - t0 > budget:
+                    stopped = "budget"
+                    next_page = pno
+                    break
+                if len(rows) >= limit_rows:
+                    stopped = "cap"
+                    next_page = pno
                     break
                 page = doc[pno]
                 cands, area = _fig_regions(page)
@@ -3698,43 +4155,83 @@ def extract_figures(db, doc_id, pdf_path, force=False, budget_s=None, max_doc=No
                             break
                     if not inside:
                         kept.append(cand)
+                # 页内暂存：一页必须在预算/上限内完整处理后，才把这一页的行写库；
+                # 否则 resumed 时同一页会重复插入（或漏掉页内剩余图）。
+                page_rows = []
+                stop_here = None
                 for k, (ra, kind, rect, label, caption) in enumerate(kept[:KB_FIG_PER_PAGE], 1):
-                    if len(rows) >= cap:
-                        stats["truncated"] = True
+                    if len(rows) + len(page_rows) >= limit_rows:
+                        stop_here = "cap"
+                        break
+                    if time.time() - t0 > budget:
+                        stop_here = "budget"
                         break
                     crop_rect = _fig_refine(rect, blocks)
                     out = _fig_render(page, crop_rect, dest, "p%03d-f%d" % (pno + 1, k))
                     if out is None:
                         continue
                     rel = out["path"].relative_to(root).as_posix()
-                    rows.append((doc_id, pno + 1, k, rel, out["w"], out["h"],
-                                 out["bytes"], label, caption, time.time()))
-        finally:
-            doc.close()
+                    page_rows.append((doc_id, pno + 1, k, rel, out["w"], out["h"],
+                                      out["bytes"], label, caption, time.time()))
+                if stop_here is not None:
+                    stopped = stop_here
+                    next_page = pno
+                    break
+                rows.extend(page_rows)
         if rows:
             db.executemany(
                 "INSERT INTO figures(doc_id,page,idx,path,w,h,bytes,label,caption,created) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?)", rows)
         db.commit()
-        # 重抽时清掉不再被引用的旧文件（页数/图数变少时会留下 p005-f2 这类孤儿）
+        total_count = existing_count + len(rows)
+        if stopped is None:
+            next_page = None
+            truncated = False
+            done = True
+        else:
+            truncated = True
+            done = False
+            next_page = int(next_page)
+        state = {"version": 1, "doc_id": int(doc_id),
+                 "pdf_size": _fig_pdf_signature(pdf).get("pdf_size"),
+                 "pdf_mtime_ns": _fig_pdf_signature(pdf).get("pdf_mtime_ns"),
+                 "next_page": next_page, "truncated": truncated, "done": done,
+                 "reason": stopped, "count": total_count, "updated_at": time.time()}
         try:
-            keep_names = {Path(str(r[3])).name for r in rows}
+            _atomic_write_json(dest / ".state.json", state)
+        except Exception:                                    # noqa: BLE001
+            pass
+        # 清理不再被引用的旧图（重抽/续抽后都可能留下孤儿）；绝不能删 .state.json。
+        try:
+            keep_names = {Path(str(r["path"])).name for r in db.execute(
+                "SELECT path FROM figures WHERE doc_id = ?", (doc_id,)).fetchall()}
+            keep_names.add(".state.json")
             for f in dest.glob("*"):
                 if f.is_file() and f.name not in keep_names:
                     f.unlink()
         except OSError:
             pass
         stats["added"] = len(rows)
+        stats["truncated"] = truncated
+        stats["resumed"] = resuming
+        stats["next_page"] = next_page
+        stats["reason"] = stopped
+        stats["count"] = total_count
     except Exception as e:                                   # noqa: BLE001
-        # 只回滚**本次抽取**的写入；失败发生在 savepoint 之前就什么都不回滚 ——
-        # 调用方未提交的写入不该被别人的失败带走（这正是下面那个 bug 的修法）。
+        # 只回滚本次抽取的写入；失败发生在 savepoint 之前就什么都不回滚。
         try:
-            if locals().get("_have_sp"):
+            if locals().get("_have_sp") and _sp:
                 db.execute("ROLLBACK TO " + _sp)
                 db.execute("RELEASE " + _sp)
         except Exception:                                    # noqa: BLE001
             pass
         stats["error"] = "%s: %s" % (type(e).__name__, str(e)[:200])
+    finally:
+        try:
+            if doc is not None:
+                doc.close()
+        except Exception:                                    # noqa: BLE001
+            pass
     stats["ms"] = round((time.time() - t0) * 1000)
     return stats
 
@@ -3907,7 +4404,7 @@ def cmd_figures(req):
     返回的 figures[i].md 是现成的 markdown 图片语法，模型直接粘进回复即可。
     """
     t0 = time.time()
-    kb_root = req.get("kb_root") or ".kb"
+    kb_root = resolve_kb_root(req.get("kb_root"))
     db = connect(kb_root)
     try:
         root = _fig_kb_root(db)
@@ -4039,7 +4536,7 @@ def cmd_figures(req):
                 continue
             already = db.execute("SELECT 1 FROM figures WHERE doc_id = ? LIMIT 1",
                                  (doc_id,)).fetchone()
-            if force or not already:
+            if force or not already or _figures_incomplete(db, doc_id, row["path"]):
                 st = extract_figures(db, doc_id, row["path"], force=force)
                 extracted["added"] += st.get("added", 0)
                 extracted["skipped"] += st.get("skipped", 0)
@@ -6381,7 +6878,7 @@ def cmd_search(req):
     related_flag = _depth_flag(req, "related", depth, False, True)
     related_k = min(max(int(req.get("related_k") or 5), 1), 10)
     ev = _evidence_opts(req, depth)
-    db = connect(req.get("kb_root") or ".kb")
+    db = connect(resolve_kb_root(req.get("kb_root")))
     try:
         resp = _search_core(db, query, top_k, snippet_w, filters, mode, cache_mode,
                             rerank_flag, related_flag, related_k, **ev)
@@ -6410,7 +6907,7 @@ def cmd_rag(req):
     related_flag = _depth_flag(req, "related", depth, False, True)
     related_k = min(max(int(req.get("related_k") or 5), 1), 10)
     ev = _evidence_opts(req, depth)
-    db = connect(req.get("kb_root") or ".kb")
+    db = connect(resolve_kb_root(req.get("kb_root")))
     try:
         resp = _search_core(db, query, top_k, snippet_w, filters, "hybrid", cache_mode_of(req),
                             rerank_flag, related_flag, related_k, **ev)
@@ -7584,7 +8081,7 @@ def cmd_verify(req):
         refs = req.get("refs")
         if refs is not None and not isinstance(refs, dict):
             return {"ok": False, "error": "refs 需要 {n:{doc_id,seq}} 形式的对象"}
-        db = connect(req.get("kb_root") or ".kb")
+        db = connect(resolve_kb_root(req.get("kb_root")))
         try:
             out = _audit_answer(db, answer, depth, refs)
         finally:
@@ -7596,7 +8093,7 @@ def cmd_verify(req):
         return {"ok": False, "error": "claims 或 answer 必填（二选一）"}
     top_k = min(max(int(req.get("top_k") or 3), 1), 5)
     t0 = time.time()
-    db = connect(req.get("kb_root") or ".kb")
+    db = connect(resolve_kb_root(req.get("kb_root")))
     try:
         out = [_verify_one(db, c, top_k) for c in claims]
         db.commit()
@@ -8045,13 +8542,21 @@ def _stale_kind(stale_revs):
 
 
 def _hf_cache_root():
-    """HF 缓存根目录：HF_HUB_CACHE > HF_HOME/hub > huggingface_hub 常量 > 默认。"""
+    """HF 缓存根目录：显式 env > config.hf_hub_cache > <data_root>/models/huggingface/hub > 旧默认。"""
     cache = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
     if cache:
-        return Path(cache).expanduser()
+        return Path(os.path.expanduser(str(cache)))
     home = os.environ.get("HF_HOME")
     if home:
-        return Path(home).expanduser() / "hub"
+        return Path(os.path.expanduser(str(home))) / "hub"
+    cfg, _exists, _err = _load_root_config()
+    cfg_path = _root_config_path()
+    explicit = _root_path_value(cfg.get("hf_hub_cache"), cfg_path.parent) if cfg else ""
+    if explicit:
+        return Path(explicit)
+    data_root = _root_path_value(cfg.get("data_root"), cfg_path.parent) if cfg else ""
+    if data_root:
+        return Path(data_root) / "models" / "huggingface" / "hub"
     try:
         import huggingface_hub.constants as _hfc
         return Path(_hfc.HF_HUB_CACHE)
@@ -8071,11 +8576,17 @@ def _model_cache_state(name):
     local = Path(os.path.expanduser(raw))
     patterns = ("*.safetensors", "*.bin", "*.onnx", "*.pt", "*.pth", "*.ckpt")
 
+    def _nonempty(p):
+        try:
+            return p.is_file() and p.stat().st_size > 0
+        except OSError:
+            return False
+
     def _has_weights(d):
-        return any(any(p.is_file() for p in d.glob(pat)) for pat in patterns)
+        return any(_nonempty(p) for pat in patterns for p in d.glob(pat))
 
     if local.is_dir():
-        has_cfg = (local / "config.json").is_file() or (local / "modules.json").is_file()
+        has_cfg = _nonempty(local / "config.json") or _nonempty(local / "modules.json")
         has_w = _has_weights(local)
         return {"name": raw, "installed": bool(has_cfg and has_w),
                 "partial": bool(has_cfg and not has_w),
@@ -8085,10 +8596,10 @@ def _model_cache_state(name):
     root = _hf_cache_root() / repo
     snaps = sorted((root / "snapshots").glob("*")) if (root / "snapshots").is_dir() else []
     complete = [s for s in snaps
-                if ((s / "config.json").is_file() or (s / "modules.json").is_file())
+                if (_nonempty(s / "config.json") or _nonempty(s / "modules.json"))
                 and _has_weights(s)]
     partial = [s for s in snaps
-               if ((s / "config.json").is_file() or (s / "modules.json").is_file())
+               if (_nonempty(s / "config.json") or _nonempty(s / "modules.json"))
                and not _has_weights(s)]
     return {"name": raw, "installed": bool(complete), "partial": bool(partial and not complete),
             "cache_dir": str(root), "snapshots": len(snaps), "source": "hf"}
@@ -8097,7 +8608,7 @@ def _model_cache_state(name):
 
 def cmd_stats(req):
     t0 = time.time()
-    db = connect(req.get("kb_root") or ".kb")
+    db = connect(resolve_kb_root(req.get("kb_root")))
     try:
         docs_n = db.execute("SELECT COUNT(*) AS n FROM docs").fetchone()["n"]
         chunks_n = db.execute("SELECT COUNT(*) AS n FROM chunks").fetchone()["n"]
@@ -8164,10 +8675,10 @@ def cmd_stats(req):
     migration.pop("logged", None)
     return {
         "ok": True,
-        "db": str((Path(req.get("kb_root") or ".kb") / "kb.sqlite").resolve()),
+        "db": str((Path(resolve_kb_root(req.get("kb_root"))) / "kb.sqlite").resolve()),
         # 宿主把 kb_root 透传下来后，这里再回显一次**绝对**路径：多会话/多工作区时，
         # “刚才入库到底写进哪个库”从返回里就能看到，不用猜（实测踩过：两个 .kb 各自 6 篇 / 483 篇）。
-        "kb_root": str(Path(req.get("kb_root") or ".kb").resolve()),
+        "kb_root": str(Path(resolve_kb_root(req.get("kb_root"))).resolve()),
         "schema_version": SCHEMA_VERSION,
         # 记录路径已不存在：抽不了图、rebuild 也修不了（源文件不在）。宿主渲染层据此给正确建议。
         "missing_files": len(missing_rows),
@@ -8386,7 +8897,7 @@ def cmd_zotero(req):
     _REL_CENTROID.clear()
     """Migrate Zotero library entries with PDF attachments into the KB."""
     t0 = time.time()
-    kb_root = req.get("kb_root") or ".kb"
+    kb_root = resolve_kb_root(req.get("kb_root"))
     zdb = _find_zotero_db(req.get("zotero_db"))
     if not zdb:
         return {"ok": False,
@@ -8575,7 +9086,7 @@ def cmd_classify(req):
       · 改完清响应缓存 —— venue/publisher 会直接体现在检索结果里。
     """
     t0 = time.time()
-    root = req.get("kb_root") or ".kb"
+    root = resolve_kb_root(req.get("kb_root"))
     db = connect(root)
     ids = {int(i) for i in (req.get("docs") or []) if str(i).strip().isdigit()}
     like = str(req.get("like") or "").strip().lower()
@@ -8667,7 +9178,7 @@ def cmd_meta_fix(req):
     """
     import urllib.parse
     t0 = time.time()
-    root = req.get("kb_root") or ".kb"
+    root = resolve_kb_root(req.get("kb_root"))
     db = connect(root)
     timeout = float(req.get("timeout_s") or 20)
     dois = {str(d).strip().lower() for d in (req.get("dois") or []) if str(d).strip()}
@@ -8749,7 +9260,7 @@ def cmd_dedup(req):
     _REL_CENTROID.clear()
     """Remove docs whose sha256 duplicates an earlier doc (keeps lowest id)."""
     t0 = time.time()
-    db = connect(req.get("kb_root") or ".kb")
+    db = connect(resolve_kb_root(req.get("kb_root")))
     removed = []
     try:
         dups = db.execute("""
@@ -8803,7 +9314,7 @@ def cmd_clear(req):
     if req.get("confirm") is not True:
         return {"ok": False,
                 "error": "清空全部文献是破坏性操作且不可恢复：请显式传 confirm: true 确认"}
-    kb_root = req.get("kb_root") or ".kb"
+    kb_root = resolve_kb_root(req.get("kb_root"))
     active_jobs = _active_job_ids(kb_root)
     if active_jobs:
         return {"ok": False, "active_jobs": active_jobs,
@@ -8826,13 +9337,13 @@ def cmd_clear(req):
         db.commit()
         # 一并清空后台任务残留（job/progress/result 旧文件会让 kb_status 读出陈旧结果）
         try:
-            jdir = _jobs_dir(req.get("kb_root") or ".kb")
+            jdir = _jobs_dir(resolve_kb_root(req.get("kb_root")))
             if jdir.exists():
                 for f in jdir.glob("*.json*"):   # 含原子写的 *.json.tmp 残留
                     f.unlink(missing_ok=True)
         except Exception:
             pass
-        db_path = str((Path(req.get("kb_root") or ".kb") / "kb.sqlite").resolve())
+        db_path = str((Path(resolve_kb_root(req.get("kb_root"))) / "kb.sqlite").resolve())
         try:                       # 图片目录同样要清：库空了却留一堆图，下次会错位
             fign = sum(1 for _ in (_fig_kb_root(db) / "figures").glob("*/*"))
             froot = _fig_kb_root(db) / "figures"
@@ -9564,7 +10075,7 @@ def _fmt_age(seconds):
 
 
 def _queue_path(root):
-    return Path(root or (Path.home() / ".kb-rag")) / FETCH_QUEUE_FILE
+    return Path(root or resolve_kb_root(None)) / FETCH_QUEUE_FILE
 
 
 def _queue_load(root):
@@ -9618,7 +10129,7 @@ def _norm_fetch_id(i):
 
 def cmd_queue_add(req):
     """把 DOI / arXiv ID 追加进队列。已存在（pending/running/done）的不重复加。"""
-    root = req.get("kb_root") or str(Path.home() / ".kb-rag")
+    root = resolve_kb_root(req.get("kb_root"))
     ids = [str(i).strip() for i in (req.get("identifiers") or []) if str(i).strip()]
     note = req.get("note") or ""
     added, skipped = [], []
@@ -9653,7 +10164,7 @@ def cmd_queue_add(req):
 
 
 def cmd_queue_status(req):
-    root = req.get("kb_root") or str(Path.home() / ".kb-rag")
+    root = resolve_kb_root(req.get("kb_root"))
     data = _queue_load(root)
     counts = {}
     for it in data["items"]:
@@ -9694,7 +10205,7 @@ def cmd_queue_status(req):
 
 def cmd_queue_run(req):
     """排干队列：取 max 条 pending → 跑一遍完整 fetch 管线（含浏览器兜底/重试/跳过）→ 回填状态（可选直接入库）。"""
-    root = req.get("kb_root") or str(Path.home() / ".kb-rag")
+    root = resolve_kb_root(req.get("kb_root"))
     target = req.get("target_dir") or str(Path(root) / "downloads")
     maxn = int(req.get("max") or 20)
     ingest = bool(req.get("ingest"))
@@ -9778,7 +10289,8 @@ def cmd_fetch(req):
     # total 被算大、跳过硬表里出现重复 reason）。同一批里同一篇只该下载一次。
     _seen = set()
     ids = [i for i in ids if not (i in _seen or _seen.add(i))]
-    target = req.get("target_dir") or str(Path.home() / ".kb-rag" / "downloads")
+    # resolve_kb_root keeps its public string contract; convert only at the path join.
+    target = req.get("target_dir") or str(Path(resolve_kb_root(req.get("kb_root"))) / "downloads")
     root = Path(target)
     root.mkdir(parents=True, exist_ok=True)
     # 跳过机制：上次确认拿不到的（付费墙/无 OA/需人工过验证）记在 .fetch-skips.json，
@@ -10144,7 +10656,7 @@ def cmd_fetch(req):
         paths = [f["path"] for f in files if f["status"] == "downloaded" and f.get("path")]
         if paths:
             try:
-                sub = {"kb_root": req.get("kb_root") or ".kb", "paths": paths}
+                sub = {"kb_root": resolve_kb_root(req.get("kb_root")), "paths": paths}
                 # 预算传下去（只传剩余部分）：下载已经把预算花掉了，入库不能又从头算一遍。
                 # 注意 0 在这里是「不限」的意思，所以「剩 0 秒」必须写成一个小正数 ——
                 # 否则入库会拿回无限预算，正好把这批想省下的时间花掉。
@@ -10166,7 +10678,7 @@ def cmd_fetch(req):
         note += (" 跳过 %d 篇（.fetch-skips.json 里已标记为暂时拿不到；"
                  "retry_skipped=true 可重试）。" % n_prev_skipped)
     # 自动整理：设了 KB_LIBRARY_DIR 的用户，下完/入库后顺手重建一次目录树（毫秒级）。
-    _lib = _maybe_build_library(req.get("kb_root") or ".kb")
+    _lib = _maybe_build_library(resolve_kb_root(req.get("kb_root")))
     if _lib is not None and _lib.get("ok"):
         note += " 已自动更新文献目录树（%d 篇 → %s）。" % (
             _lib.get("placed") or 0, _lib.get("target") or "")
@@ -10859,7 +11371,7 @@ STATE_KEYS = {
 
 def _state_path(kb_root):
     """<workspace>/.kb-rag/state.json —— 与 .kb 同级，用户可见、可手改、跨会话记住。"""
-    return Path(kb_root or ".kb").resolve().parent / ".kb-rag" / "state.json"
+    return Path(resolve_kb_root(kb_root)).resolve().parent / ".kb-rag" / "state.json"
 
 
 def cmd_state(req):
@@ -10966,7 +11478,7 @@ def cmd_ingest_async(req):
     注意：子进程与主进程并发写同一 kb.sqlite；任务期间同库的写命令会撞锁失败
     （读命令经逐文件 commit + 孤儿清理容错后可正常连接）。"""
     import subprocess, uuid
-    kb_root = req.get("kb_root") or ".kb"
+    kb_root = resolve_kb_root(req.get("kb_root"))
     command = req.get("command") or "ingest"          # 后台任务要执行的引擎命令
     job_id = uuid.uuid4().hex[:12]
     jdir = _jobs_dir(kb_root)
@@ -11049,7 +11561,7 @@ def run_async_job(jobfile):
 def cmd_status(req):
     """查询后台任务：done 时返回完整结果（totals + files 最近 20 条），running 时返回进度。"""
     job_id = (req.get("job_id") or "").strip()
-    kb_root = req.get("kb_root") or ".kb"
+    kb_root = resolve_kb_root(req.get("kb_root"))
     if not job_id:
         return {"ok": False, "error": "job_id 必填（来自 kb_ingest async_mode 或 ingest_async 的返回）"}
     if not _valid_job_id(job_id):
@@ -11243,7 +11755,7 @@ def _read_json_quiet(path):
 def _quick_doc_count(kb_root):
     """库里已有多少篇（"是不是首次入库"的判据）。没有库 → 0，读不动 → None；绝不建库。"""
     try:
-        p = Path(kb_root or ".kb") / "kb.sqlite"
+        p = Path(resolve_kb_root(kb_root)) / "kb.sqlite"
         if not p.is_file():
             return 0
         db = sqlite3.connect("file:%s?mode=ro" % p.as_posix(), uri=True, timeout=0.5)
@@ -11349,7 +11861,7 @@ def cmd_models(req):
 
     刻意**不调用** get_embedder() / get_reranker()：那两个函数会触发下载，
     "查一下状态"变成"开始下 1.1 GB"是最糟的副作用（cmd_stats 也是同样的取舍）。"""
-    kb_root = req.get("kb_root") or ".kb"
+    kb_root = resolve_kb_root(req.get("kb_root"))
     progress_dir = req.get("progress_dir")
     roles = {}
     missing_bytes = 0
@@ -11545,7 +12057,7 @@ def cmd_models_download(req):
 
     为什么 argv 而不是 stdin JSON：main() 会把 stdin 读到 EOF，父进程保持管道打开会挂。
     """
-    kb_root = req.get("kb_root") or ".kb"
+    kb_root = resolve_kb_root(req.get("kb_root"))
     progress_dir = req.get("progress_dir")
     mirror_raw = req.get("mirror")
     mirror = str(mirror_raw if mirror_raw is not None else "auto").strip().lower()
@@ -11605,88 +12117,12 @@ LIBRARY_STATE = ".library-state.json"
 LIBRARY_FILES_CAP = 500          # 响应里回显的明细上限（再多用 index.csv）
 LIBRARY_SKIP_CAP = 200           # skipped 明细上限（真实库几千条时响应会爆）
 
-DEFAULT_TAXONOMY = {
-    "2d-materials": {
-        "label": "二维材料",
-        "keywords": ["graphene", "mos2", "mose2", "ws2", "wse2", "h-bn", "hbn", "mxene",
-                     "tmdc", "dichalcogenide", "monolayer", "bilayer", "few-layer",
-                     "2d material", "two-dimensional", "van der waals", "vdw",
-                     "heterostructure", "twisted", "moire"],
-        "subdomains": {
-            "growth": ["cvd", "chemical vapo", "mocvd", "ald", "nucleation", "grain boundar",
-                       "sapphire", "wafer", "epitax", "seed", "domain size"],
-            "transfer-devices": ["transfer", "transistor", "fet", "photodetector",
-                                 "phototransistor", "device", "contact"],
-            "characterization": ["raman", "photoluminescence", "pl map", "stem", "afm",
-                                 "xps", "second harmonic"],
-        },
-    },
-    "oxide-epitaxy": {
-        "label": "氧化物薄膜与外延",
-        "keywords": ["oxide", "epitax", "thin film", "pld", "pulsed laser deposition",
-                     "sputter", "mbe", "sapphire", "mica", "muscovite", "buffer layer",
-                     "heteroepitax", "lattice mismatch", "strain"],
-        "subdomains": {
-            "growth": ["pld", "pulsed laser", "sputter", "mbe", "ald", "cvd", "anneal"],
-            "substrate": ["mica", "muscovite", "sapphire", "lithium niobate", "flexible"],
-            "characterization": ["xrd", "rocking curve", "tem", "afm", "raman"],
-        },
-    },
-    "ferroelectrics": {
-        "label": "铁电与多铁",
-        "keywords": ["ferroelectric", "multiferroic", "domain wall", "polarization",
-                     "bifeo3", "hfo2", "hafnia", "piezoelectric", "curie",
-                     "phase transition", "conductive domain"],
-        "subdomains": {
-            "thin-films": ["thin film", "epitax", "pld", "strain"],
-            "domains": ["domain wall", "domain structure", "switching", "pfm"],
-            "coupling": ["magnetoelectric", "multiferroic", "coupling"],
-        },
-    },
-    "magnetism": {
-        "label": "磁性材料与自旋电子学",
-        "keywords": ["magnet", "magnetic order", "ferrimagnet", "ferromagnet", "spin",
-                     "magnetite", "fe3o4", "hematite", "anisotropy", "exchange bias",
-                     "curie temperature", "spintronic", "hall"],
-        "subdomains": {
-            "thin-films": ["thin film", "epitax", "pld", "sputter"],
-            "2d-magnets": ["two-dimensional", "monolayer", "ultrathin", "nanosheet"],
-            "characterization": ["moke", "vsm", "squid", "xmcd", "neutron"],
-        },
-    },
-    "semiconductor-devices": {
-        "label": "半导体与光电器件",
-        "keywords": ["photodetector", "photovoltaic", "led", "diode", "transistor",
-                     "ga2o3", "gallium oxide", "band gap", "carrier", "heterojunction",
-                     "solar cell", "photoelectro", "water splitting"],
-        "subdomains": {
-            "detectors": ["photodetector", "ultraviolet", "imaging", "responsivity"],
-            "energy": ["photoelectro", "water splitting", "solar", "catalyst"],
-            "devices": ["transistor", "diode", "heterojunction", "gate"],
-        },
-    },
-    "bio-nano": {
-        "label": "生物与 DNA 纳米技术",
-        "keywords": ["dna", "rna", "origami", "nucleotide", "oligonucleotide", "protein",
-                     "enzyme", "self-assembly", "nanotube", "tile", "circrna", "ligase"],
-        "subdomains": {
-            "assembly": ["origami", "tile", "self-assembly", "nanotube"],
-            "rna": ["rna", "circrna", "splicing", "transcription"],
-            "tools": ["ligase", "polymerase", "synthesis", "labeling"],
-        },
-    },
-    "methods-instrumentation": {
-        "label": "方法与表征技术",
-        "keywords": ["method", "protocol", "workflow", "instrument", "spectroscop",
-                     "microscop", "diffraction", "simulation", "density functional",
-                     "first-principles", "machine learning", "review"],
-        "subdomains": {
-            "characterization": ["raman", "xrd", "tem", "afm", "xps", "spectroscop"],
-            "theory": ["density functional", "first-principles", "simulation", "model"],
-            "reviews": ["review", "perspective", "progress report"],
-        },
-    },
-}
+# 不内置任何领域分类表或关键词。
+# kb_library 的自动归类必须由用户在 <kb_root>/taxonomy.json 里显式提供自己的领域表；
+# 没有该文件（或文件无效）时分类表为空，所有文献进 00-uncategorized，不做猜测。
+# 为什么：写死一套关键词只对某一类文献库有效，会把别人的库分错，也会把维护者的
+# 研究方向/文献分类泄露到公开代码里（2026-12-20 用户报告的隐私问题）。
+DEFAULT_TAXONOMY = {}
 
 # 这些短词只在**词边界**上算命中：`led` ⊂ controlled、`tem` ⊂ system、`gate` ⊂ aggregate
 # 曾把 15% 的论文分错领域（185 篇里 27 篇，实测）。ASCII 关键词统一走词边界匹配。
@@ -11694,8 +12130,7 @@ _LIB_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9 ._/+\-]*$")
 
 # 短词/缩写一律走词边界：`led` ⊂ controlled、`tem` ⊂ system、`gate` ⊂ aggregate、
 # `hall` ⊂ shallow、`tile` ⊂ volatile —— 这几个纯子串匹配曾把 185 篇里 27 篇（15%）分错领域。
-# 长词（magnet/magnetite、epitax、spectroscop 这类词干）仍按子串匹配：分类表是**词干表**，
-# 让 `magnet` 命中 `magnetic` / `magnetite` 是刻意的召回设计，不是失误。
+# 长词（词干）仍按子串匹配：分类表是**词干表**，让长词干命中它的派生词是刻意的召回设计。
 _LIB_EXACT_TOKENS = {
     "led", "tem", "gate", "hall", "tile", "ald", "mbe", "fet", "pld", "afm", "xps",
     "xrd", "stem", "squid", "vsm", "moke", "cvd", "moire", "catalyst", "oxide",
@@ -11708,7 +12143,7 @@ def _lib_hit(keyword, haystack):
     · 非 ASCII（中文）→ 子串；
     · 多词短语（"chemical vapo" 这类刻意前缀）→ 子串；
     · 短词/缩写（≤3 字符或 _LIB_EXACT_TOKENS）→ **词边界**，防 controlled⊃led；
-    · 其余英文词干 → 子串（magnet ⊃ magnetite 是刻意的）。
+    · 其余英文词干 → 子串（长词干命中其派生词是刻意的）。
     """
     k = str(keyword or "").strip().lower()
     if not k:
@@ -11740,6 +12175,8 @@ def _lib_slug(text, fallback="general", cap=60):
         return fallback
     if s.split(".")[0].lower() in _RESERVED_WIN:
         return fallback
+    if s.isascii():
+        s = s.lower()                       # Windows 文件系统不区分大小写：2D-MATERIALS 与 2d-materials 必须同一领域
     return (s[:cap].strip("-_ .") or fallback)
 
 
@@ -11768,7 +12205,7 @@ def _library_open_ro(kb_root):
     以前 plan 走 connect()：它会 mkdir + 建表 + 迁移（`connect` 的既定行为），
     于是"库根打错一个字"的后果是"生成了一个空库并回报 0 篇"——用户以为库丢了。
     """
-    kb_path = Path(kb_root or ".kb")
+    kb_path = Path(resolve_kb_root(kb_root))
     db_path = kb_path / "kb.sqlite"
     if not db_path.is_file():
         raise FileNotFoundError(
@@ -11788,34 +12225,55 @@ def _library_open_ro(kb_root):
     return con
 
 
-def _library_taxonomy(kb_root):
-    """默认分类表 + `<kb_root>/taxonomy.json` 深合并（同 domain 键覆盖，新增键追加）。
+def _library_taxonomy_checked(kb_root):
+    """读取用户 taxonomy.json，返回 (tax, warnings)；坏配置不阻断构建但必须可解释。
 
-    用户想按自己的方向分类，就往库根放一个 taxonomy.json：
-      {"oxide-epitaxy": {"label": "氧化物外延", "keywords": ["oxide"], "subdomains": {...}}}
-    领域/子领域名在**使用时**统一过 _lib_slug，配置里写什么都不可能拼出 target 外的路径。
+    与旧版相比不静默吞错误：JSON 语法错误、顶层/子领域结构不对、`subdomains` 值不是
+    list（旧代码会把 "abcdef" 逐字符拆成关键词）以及 `keywords` 不是 list 都会记录 warning。
     """
-    tax = copy.deepcopy(DEFAULT_TAXONOMY)
-    path = Path(kb_root or ".kb") / "taxonomy.json"
-    if path.is_file():
-        try:
-            user = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(user, dict):
-                for dom, spec in user.items():
-                    if not isinstance(spec, dict):
+    tax = {}
+    warnings = []
+    path = Path(resolve_kb_root(kb_root)) / "taxonomy.json"
+    if not path.is_file():
+        return tax, warnings
+    try:
+        user = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:                                  # noqa: BLE001
+        return {}, ["taxonomy.json 无法解析，已按未配置分类表处理：%s: %s" % (type(exc).__name__, exc)]
+    if not isinstance(user, dict):
+        return {}, ["taxonomy.json 顶层必须是 JSON 对象（domain -> 配置），已按未配置分类表处理"]
+    for dom, spec in user.items():
+        if not isinstance(spec, dict):
+            warnings.append("taxonomy.json 的领域 %r 配置不是对象，已忽略" % (dom,))
+            continue
+        key = _lib_slug(dom, "custom")
+        cur = tax.setdefault(key, {"label": key, "keywords": [], "subdomains": {}})
+        if isinstance(spec.get("label"), str) and spec["label"].strip():
+            cur["label"] = spec["label"]
+        if "keywords" in spec:
+            kws = spec.get("keywords")
+            if isinstance(kws, list):
+                cur["keywords"] = [str(k).lower() for k in kws if str(k).strip()]
+            else:
+                warnings.append("taxonomy.json 的领域 %r 的 keywords 必须是数组，已忽略该字段" % (dom,))
+        if "subdomains" in spec:
+            subs = spec.get("subdomains")
+            if not isinstance(subs, dict):
+                warnings.append("taxonomy.json 的领域 %r 的 subdomains 必须是对象，已忽略该字段" % (dom,))
+            else:
+                clean_subs = {}
+                for sub, values in subs.items():
+                    if not isinstance(values, list):
+                        warnings.append("taxonomy.json 的领域 %r 的子领域 %r 的值必须是数组，已忽略该子领域" % (dom, sub))
                         continue
-                    key = _lib_slug(dom, "custom")
-                    cur = tax.setdefault(key, {"label": key, "keywords": [], "subdomains": {}})
-                    if isinstance(spec.get("label"), str) and spec["label"].strip():
-                        cur["label"] = spec["label"]
-                    if isinstance(spec.get("keywords"), list):
-                        cur["keywords"] = [str(k).lower() for k in spec["keywords"] if str(k).strip()]
-                    if isinstance(spec.get("subdomains"), dict):
-                        cur.setdefault("subdomains", {}).update(
-                            {_lib_slug(k, "general"): [str(x).lower() for x in (v or []) if str(x).strip()]
-                             for k, v in spec["subdomains"].items()})
-        except Exception:                                     # noqa: BLE001
-            pass                                              # 坏文件不阻断构建，沿用默认表
+                    clean_subs[_lib_slug(sub, "general")] = [str(x).lower() for x in values if str(x).strip()]
+                cur.setdefault("subdomains", {}).update(clean_subs)
+    return tax, warnings
+
+
+def _library_taxonomy(kb_root):
+    """只读用户自己的 `<kb_root>/taxonomy.json`；不合并任何内置分类表。"""
+    tax, _warnings = _library_taxonomy_checked(kb_root)
     return tax
 
 
@@ -11901,17 +12359,21 @@ def _lib_first_author(authors):
 
 
 def _lib_filename(row):
-    """`<末位作者姓> <年> - <标题>.pdf`，长标题在**词边界**截断（不切断单词）。"""
+    """`<第一作者姓> <年> - <标题>.pdf`；总文件名（含 .pdf）不超过 150 字符，按词边界截断。"""
     # 作者字段同样来自外部元数据，必须和标题一样过字符消毒：`/`、`\` 会把树压成 4 段，
     # `:` 在 NTFS 上会写成数据流（文件"消失"），`<>` 直接落位失败。
     author = _lib_safe(_lib_first_author(row["authors"]), 40)
     year = row["year"] if row["year"] else "n.d."
     title = _BAD_CHARS.sub("_", str(row["title"] or "")).strip()
-    full = re.sub(r"\s+", " ", "%s %s - %s" % (author, year, title)).strip(". ")
-    if len(full) > 150:
-        cut = full[:150]
+    stem_head = "%s %s" % (author, year)
+    full = re.sub(r"\s+", " ", (stem_head + (" - " + title if title else ""))).strip(". ")
+    max_stem = 150 - len(".pdf")
+    if len(full) > max_stem:
+        cut = full[:max_stem]
         space = cut.rfind(" ")
-        full = (cut[:space] if space > 100 else cut).rstrip(" .-")
+        full = (cut[:space] if space > 0 else cut).rstrip(" .-")
+        if not full:
+            full = cut.rstrip(" .-")
     return (full or "untitled") + ".pdf"
 
 
@@ -12101,7 +12563,7 @@ def cmd_library(req):
     prune_force = prune_mode == "force"
     do_prune = prune_mode is not False
 
-    kb_root = req.get("kb_root") or ".kb"
+    kb_root = resolve_kb_root(req.get("kb_root"))
     read_only = action in ("plan", "stats")
     kb_path = Path(kb_root)
     if not read_only and not (kb_path / "kb.sqlite").is_file():
@@ -12120,7 +12582,7 @@ def cmd_library(req):
                                           "稍后重试（database is locked）"}
         return {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
     try:
-        taxonomy = _library_taxonomy(kb_root)
+        taxonomy, tax_warnings = _library_taxonomy_checked(kb_root)
         rows = db.execute(
             "SELECT id,path,title,authors,year,journal,doi,kind,sha256,size,chunk_count "
             "FROM docs ORDER BY id").fetchall()
@@ -12183,6 +12645,13 @@ def cmd_library(req):
         "uncategorized": sum(1 for e in entries if e["domain"] == UNCATEGORIZED),
         "domains": domains, "mode": mode, "engine": VERSION,
     }
+    summary["taxonomy"] = {"configured": bool(taxonomy), "domains": len(taxonomy)}
+    if tax_warnings:
+        summary["taxonomy_warning"] = "；".join(tax_warnings)
+    if not taxonomy:
+        summary["note"] = ("未配置分类表（<kb_root>/taxonomy.json）：不做关键词归类，"
+                           "全部文献进 00-uncategorized。要按领域整理，请在库根提供自己的 "
+                           "taxonomy.json（领域名、关键词与子领域由你定）。")
 
     if read_only:
         summary["skipped"] = skipped[:LIBRARY_SKIP_CAP]
@@ -12348,9 +12817,13 @@ def cmd_library(req):
     catalog = target / "catalog.html"
     catalog.write_text(_library_catalog_html(placed), encoding="utf-8")
 
-    lines = ["# 文献目录（按领域分类）", "",
-             "共 **%d** 篇，按 %d 个领域分到 `领域/子领域/` 两级目录。" % (
-                 len(placed), len([d for d in domains if d != UNCATEGORIZED])),
+    n_domains = len([d for d in domains if d != UNCATEGORIZED])
+    if taxonomy:
+        intro = ("共 **%d** 篇，按 %d 个领域分到 `领域/子领域/` 两级目录。" % (len(placed), n_domains))
+    else:
+        intro = ("共 **%d** 篇。未配置领域分类表，全部落在 `00-uncategorized/`；"
+                 "不做关键词自动归类。" % len(placed))
+    lines = ["# 文献目录", "", intro,
              "", "| 领域 | 篇数 | 体积 | 子领域 |", "|---|---:|---:|---|"]
     for dom, d in sorted(domains.items()):
         subs = "、".join("%s(%d)" % (k, v) for k, v in sorted(d["subdomains"].items()))
@@ -12362,11 +12835,19 @@ def cmd_library(req):
               'python kb_engine.py library \'{"kb_root": "<库根>", "target": "<本目录>"}\'',
               "```", "",
               "## 分类怎么来的", "",
-              "只看已有元数据（标题 / 期刊）和正文关键词打分：标题命中 ×3、期刊 ×2、正文 ×1；",
+              "**不内置任何领域分类表或关键词**：没有 `taxonomy.json` 时不做自动归类，"
+              "所有文献都进 `00-uncategorized/`，不会猜测领域。",
+              "",
+              "要按自己的领域整理，请在库根放一个 `taxonomy.json`，领域名、关键词、子领域由你定，例如：",
+              "",
+              "```json",
+              '{"my-domain": {"label": "我的领域", "keywords": ["keyword-a", "keyword-b"], '
+              '"subdomains": {"sub-a": ["keyword-c"]}}}',
+              "```", "",
+              "提供分类表之后才会按关键词打分：只看已有元数据（标题 / 期刊）和正文关键词，"
+              "标题命中 ×3、期刊 ×2、正文 ×1；",
               "ASCII 关键词按**词边界**匹配（`led` 不会命中 `controlled`）。",
               "低于阈值的进 `00-uncategorized/` —— 宁可不归类，也不硬塞。", "",
-              "想按自己的方向分类：在库根放一个 `taxonomy.json`（同键覆盖，例如",
-              '`{"oxide-epitaxy": {"label": "氧化物外延", "keywords": ["oxide"], "subdomains": {}}}`）。',
               "领域/子领域名会被规范化（`..`、绝对路径、Windows 保留名一律回退），拼不出目录外的路径。",
               "", "## 文件与硬链接", "",
               "默认用**硬链接**落位（同一磁盘不占额外空间）；跨盘或文件系统不支持时自动退成复制。",
@@ -12438,6 +12919,7 @@ def cmd_serve():
     模型仍然**按需加载**（第一次检索时加载）。曾试过在这里预热，实测更慢：
     冷启动首问 13.2 s → 预热后 45.9 s，见 docs/BACKLOG.md「首问延迟」。
     """
+    _ensure_root_runtime()
     stdout = sys.stdout.buffer
     for raw in sys.stdin.buffer:
         line = raw.strip()
@@ -12463,6 +12945,7 @@ def cmd_serve():
                    "websearch": cmd_websearch,
                    "reload": cmd_reload, "state": cmd_state,
                    "library": cmd_library,
+                   "root": cmd_root,
                    "models": cmd_models}.get(command)
         try:
             if handler is None:
@@ -16426,7 +16909,7 @@ def _call_log_scope_root(command, req):
     elif command in _CALL_LOG_HOME_ROOT_COMMANDS:
         value = str(Path.home() / ".kb-rag")
     else:
-        value = ".kb"
+        value = resolve_kb_root(None, auto_init=False)
     try:
         return _call_log_norm_path(value)
     except Exception:
@@ -16710,13 +17193,14 @@ def main():
         sys.stdout.write(json.dumps({"ok": False, "error": "usage: kb_engine.py "
                                      "<ingest|ingest_async|status|search|rag|verify|figures|answer|stats|"
                                      "zotero|dedup|clear|fetch|websearch|meta_fix|classify|reload|state|models|"
-                                     "models_download|run_job|serve|queue_add|queue_status|queue_run|library>"}))
+                                     "models_download|run_job|serve|queue_add|queue_status|queue_run|library|root>"}))
         return 1
     command = sys.argv[1]
     if command == "serve":
         cmd_serve()
         return 0
     if command == "run_job":          # 后台任务子进程入口（argv 传 job 文件，不走 stdin）
+        _ensure_root_runtime()
         run_async_job(sys.argv[2] if len(sys.argv) > 2 else "")
         return 0
     if command == "models_download":  # 首次准备：argv 传 JSON（子进程不该依赖 stdin）
@@ -16726,6 +17210,7 @@ def main():
             sys.stdout.write(json.dumps({"ok": False, "error": "bad argv JSON: %s" % e}))
             return 1
         req = _expand_req_paths(req)
+        _ensure_root_runtime()
         try:
             resp = _invoke_logged("models_download", req, cmd_models_download)
         except Exception as e:
@@ -16742,6 +17227,7 @@ def main():
                "reload": cmd_reload, "state": cmd_state,
                "models": cmd_models, "models_download": cmd_models_download,
                "meta_fix": cmd_meta_fix, "classify": cmd_classify,
+               "root": cmd_root,
                "library": cmd_library}.get(command)
     if handler is None:
         sys.stdout.write(json.dumps({"ok": False, "error": f"unknown command: {command}"}))
@@ -16750,16 +17236,27 @@ def main():
         # 一次性调用（宿主在守护进程忙时绕开它，见 lib/index.js 的 runOnce）用 argv 传请求：
         # `kb_engine.py stats '{"kb_root":"…"}'`。宿主不必依赖 stdin 管道，就少一条
         # “管道未关闭/编码不对”的失败面。argv 给了 JSON 就不再读 stdin。
-        argv_req = sys.argv[2] if len(sys.argv) > 2 else ""
+        root_action = None
+        if command == "root" and len(sys.argv) > 2 and sys.argv[2] in ("show", "init", "ensure", "set"):
+            root_action = sys.argv[2]
+            argv_req = sys.argv[3] if len(sys.argv) > 3 else "{}"
+        else:
+            argv_req = sys.argv[2] if len(sys.argv) > 2 else ""
         if argv_req.strip().startswith("{"):
             req = json.loads(argv_req)
         else:
             raw = sys.stdin.buffer.read()
             req = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+        if root_action is not None and isinstance(req, dict):
+            req.setdefault("action", root_action)
     except Exception as e:
         sys.stdout.write(json.dumps({"ok": False, "error": f"bad request JSON: {e}"}))
         return 1
     req = _expand_req_paths(req)
+    if command != "root":
+        _ensure_root_runtime()
+    # `root` commands must not pre-seed HF_HUB_CACHE from the config they are
+    # about to inspect or edit; they resolve paths without mutating env first.
     try:
         resp = _invoke_logged(command, req, handler)
         resp.setdefault("ok", True)

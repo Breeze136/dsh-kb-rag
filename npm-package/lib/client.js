@@ -101,22 +101,12 @@ window.__ModuleLoader__.load({
     }
 
     function apply(ctx) {
-      const slots = ctx.get("slots");
-      if (slots === undefined) return;
-
-      // 本插件注入到 document.head 的样式元素（引用块卡片 + 进度条动画），卸载 / HMR 时由 ctx.effect 清理。
-      const ownedStyleEls = new Set();
-      function dropOwnedStyles() {
-        ownedStyleEls.forEach(function (el) {
-          try { if (el && el.parentNode) el.parentNode.removeChild(el); } catch (e) { /* 已不在 DOM */ }
-        });
-        ownedStyleEls.clear();
-        barCssReady = false;
-      }
       // 固定蓝引用块卡片样式内置随包分发：新用户无需另装样式插件；没有开关、不读写 localStorage。
       // 与 @local/quote-card 的 CSS 保持同一套取值；两边都装时同色重复注入无害。
+      // 先注入样式：不依赖 slots 服务是否可用 —— 这样即使本轮拿不到 slots，引用块也会是蓝色。
+      // 选择器用 [class*="markdown"]：覆盖 DSH 0.3 的 <hash>_markdown 以及小写 markdown 等根类名变体。
       const QUOTE_CARD_CSS = [
-        '[class*="_markdown"] blockquote{',
+        '[class*="markdown"] blockquote{',
         'font-family:"Times New Roman","Nimbus Roman",Georgia,"Songti SC","SimSun",serif!important;',
         'line-height:1.78!important;',
         'text-align:justify!important;',
@@ -129,7 +119,7 @@ window.__ModuleLoader__.load({
         'padding:9px 14px 10px 15px!important;',
         'margin:10px 0!important;',
         '}',
-        '[class*="_markdown"] blockquote>p:first-child>strong:first-child{',
+        '[class*="markdown"] blockquote>p:first-child>strong:first-child{',
         'display:inline-block;',
         'background:rgba(74,140,247,.13);',
         'color:#2f6fd0;',
@@ -143,6 +133,16 @@ window.__ModuleLoader__.load({
         'vertical-align:1px;',
         '}',
       ].join("");
+      // 本插件注入到 document.head 的样式元素（引用块卡片 + 进度条动画），卸载 / HMR 时由 ctx.effect 清理。
+      const ownedStyleEls = new Set();
+      let barCssReady = false;
+      function dropOwnedStyles() {
+        ownedStyleEls.forEach(function (el) {
+          try { if (el && el.parentNode) el.parentNode.removeChild(el); } catch (e) { /* 已不在 DOM */ }
+        });
+        ownedStyleEls.clear();
+        barCssReady = false;
+      }
       function applyQuoteCardCss() {
         try {
           let el = document.querySelector('style[data-kb-rag="quote-card"]');
@@ -158,27 +158,37 @@ window.__ModuleLoader__.load({
       if (typeof ctx.effect === "function") ctx.effect(function () { return dropOwnedStyles; });
       { const quoteCardEl = applyQuoteCardCss(); if (quoteCardEl) ownedStyleEls.add(quoteCardEl); }
 
+      // 引用块样式已经注入；后面的卡片/进度条需要 slots。拿不到就只保留样式，不影响引用块变蓝。
+      const slots = ctx.get("slots");
+      if (slots === undefined) return;
+
       const accent = "var(--dsw-alias-brand-primary, #4a9eff)";
       const accentBorder = "color-mix(in srgb,var(--dsw-alias-brand-primary,#4a9eff) 30%,transparent)";
       const accentSubtle = "color-mix(in srgb,var(--dsw-alias-brand-primary,#4a9eff) 9%,transparent)";
       const muted = "var(--dsw-alias-label-secondary, #999)";
       const border = "var(--dsw-alias-border-l1, rgba(128,128,128,0.4))";
+      // 固定蓝卡片外观：与回答里的引用块同色（#4a8cf7 / rgba(74,140,247,…)），不跟随宿主的
+      // bg-layer-1。宿主深色皮肤下 bg-layer-1 是黑色，新用户会看到「检索/入库是黑的」。
+      const blueCardBg = "rgba(74,140,247,.06)";
+      const blueCardBorder = "rgba(74,140,247,.18)";
       const styles = {
-        box: { margin: "8px 0", fontSize: 12, lineHeight: 1.5, fontFamily: "inherit" },
+        box: { margin: "8px 0", fontSize: 12, lineHeight: 1.5, fontFamily: "inherit",
+               background: blueCardBg, border: "1px solid " + blueCardBorder,
+               borderLeft: "4px solid #4a8cf7", borderRadius: "0 9px 9px 0",
+               padding: "9px 12px 10px" },
         // 调用中的工具行：蓝色高亮，和结果卡/普通工具行区分开（只在 preparing/start 用）。
         waiting: {
-          background: accentSubtle,
-          border: "1px solid " + accentBorder,
-          borderLeft: "3px solid " + accent,
-          borderRadius: 6,
-          padding: "8px 10px",
-          boxShadow: "0 0 0 3px rgba(74,158,255,0.06)",
+          background: "rgba(74,140,247,.10)",
+          borderColor: "rgba(74,140,247,.30)",
+          borderLeftColor: "#4a8cf7",
+          boxShadow: "0 0 0 3px rgba(74,140,247,.06)",
         },
         head: { fontWeight: 700, fontSize: 12, color: accent, marginBottom: 6 },
         meta: { color: muted, fontSize: 11, marginBottom: 4 },
         stage: { color: muted, fontSize: 11, marginTop: 2, marginBottom: 4 },
-        card: { border: "1px solid " + border, borderLeft: "3px solid " + accent, borderRadius: 6,
-                padding: "8px 10px", marginBottom: 8, background: "var(--dsw-alias-bg-layer-1, transparent)" },
+        card: { border: "1px solid rgba(74,140,247,.16)", borderLeft: "3px solid #4a8cf7",
+                borderRadius: 6, padding: "8px 10px", marginBottom: 8,
+                background: "rgba(74,140,247,.045)" },
         src: { fontWeight: 600, fontSize: 12, wordBreak: "break-word" },
         rest: { color: muted, fontSize: 11, marginTop: 2 },
         link: { color: accent, fontSize: 11, textDecoration: "underline", cursor: "pointer" },
@@ -202,7 +212,6 @@ window.__ModuleLoader__.load({
       // 进度条：卡片拿不到宿主的实时百分比（那条数据在 ctx.jobs 里，客户端半边没有通道），
       // 所以只有宿主返回时那一刻的快照能给确定值；其余情况用不确定条（CSS 动画），
       // 并在文字里明确指向**会话头部「后台任务」面板** —— 那才是实时进度所在。
-      let barCssReady = false;
       function ensureBarCss() {
         if (barCssReady) return;
         barCssReady = true;
@@ -697,8 +706,8 @@ window.__ModuleLoader__.load({
         if (meta.setup_required === true) {
           const kids = [];
           kids.push(React.createElement("div", { style: styles.head },
-            meta.setup_deferred === true ? "首次准备 · 本次没有入库" : "首次准备 · 正在下载本地模型"));
-          kids.push(React.createElement(Bar, { pct: null }));
+            meta.setup_deferred === true ? "首次准备 · 本次没有入库" : "首次准备 · 正在配置环境"));
+          if (!meta.setup_deferred) kids.push(React.createElement(Bar, { pct: null }));
           if (meta.note) {
             kids.push(React.createElement("div", { style: styles.stage }, String(meta.note)));
           }

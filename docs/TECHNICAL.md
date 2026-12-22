@@ -1,4 +1,4 @@
-# 技术参数与实现参考（kb-rag 1.7.1）
+# 技术参数与实现参考（kb-rag 1.7.2）
 
 > 这是 README 的技术附录：版本、协议、参数、默认值、数据结构、性能与限制。
 > 面向“要改它 / 要调它 / 要核对它”的读者；只想了解功能和用法，读 [README](../README.md) 或 [README_CN](../README_CN.md)。
@@ -10,8 +10,8 @@
 
 | 项 | 值 |
 |---|---|
-| npm 包 | `dsh-kb-rag@1.7.1` |
-| 引擎 `VERSION` | `3.7.6` |
+| npm 包 | 当前正式版 `dsh-kb-rag@1.7.2`；引擎 `VERSION` 3.8.0 |
+| 引擎 `VERSION` | `3.8.0` |
 | 库结构 `SCHEMA_VERSION` | `6`（v5 新增 `figures` 表，v6 为后续纯加法步骤；`PRAGMA user_version`） |
 | 解析器 `PARSER_REV` | `5`（影响分块的 rev 集合 `{4,5}`） |
 | DSH 工具 | 15 个（`kb_ingest` / `kb_status` / `kb_zotero` / `kb_search` / `kb_rag` / `kb_verify` / `kb_figures` / `kb_scope` / `kb_stats` / `kb_dedup` / `kb_clear` / `kb_fetch` / `kb_web` / `kb_library` / `kb_queue`） |
@@ -52,11 +52,12 @@ MCP server process
                                              .kb-jobs/<id>.job.json / .result.json / .progress.json
 ```
 
-- **一个工作区一个引擎守护进程**；DSH 半边按 `workspace` 切换/终止旧进程。
+- **一个库根一个引擎守护进程**；DSH 半边按解析出的库根切换/复用进程（1.7.2 起默认不再按工作区 `.kb` 分库）。
+- **共享数据根（1.7.2 起）**：配置指针默认 `%LOCALAPPDATA%\kb-rag\config.json`（POSIX `${XDG_CONFIG_HOME:-~/.config}/kb-rag/config.json`，`KB_RAG_CONFIG` 可覆盖）。库根优先级：单次 `kb_root` > `KB_RAG_ROOT` > config 的显式 `kb_root` > `<config.data_root>/kb` > 首次推荐默认（并写入 config）。模型缓存优先级：`HF_HUB_CACHE` > `HUGGINGFACE_HUB_CACHE` > `HF_HOME/hub` > config 的 `hf_hub_cache` > `<data_root>/models/huggingface/hub`。旧工作区 `.kb` / `~/.kb-rag` 不自动扫描或合并。
 - `serve` 内命令**串行**执行（单队列）；长任务请走 `ingest_async`，否则会占住队列。
 - MCP 的 `EngineClient` 维护常驻 `serve`，单次调用默认超时 `KB_ENGINE_TIMEOUT=1200 s`。
 - 宿主侧工具超时：入库/图/维护 `1 800 000 ms`（30 min）；检索类较短。
-- SQLite 默认 `DELETE` journal，`KB_SQLITE_WAL=1` 才启用 WAL（同步 `.kb` 目录时默认更安全）。
+- SQLite 默认 `DELETE` journal，`KB_SQLITE_WAL=1` 才启用 WAL（同步数据根目录时默认更安全）；连接默认 `busy_timeout=30s`，`KB_SQLITE_TIMEOUT` 可覆盖。
 - 可选本地调用日志（`KB_CALL_LOG=1`）在引擎顶层命令结束时追加一行紧凑 CSV；见 §9.7。
 
 ---
@@ -85,6 +86,7 @@ MCP server process
 | `answer` | 答案页 envelope | 单独渲染 HTML |
 | `serve` | — | 常驻 JSONL 守护 |
 | `run_job` | job 文件路径 | 异步任务子进程入口 |
+| `root` | `action=show|init|ensure|set`, `data_root`, `kb_root`, `hf_hub_cache` | 查看/初始化/设置共享数据根；`show` 只读；`ensure` 在无配置时写推荐默认、已有配置不覆盖 |
 
 ---
 
@@ -277,6 +279,8 @@ meta(key, value)          -- schema_version / parser rev / embed dim / state
 | `KB_ASYNC_THRESHOLD` | 25 | 超过则转后台 |
 | `KB_BATCH_BUDGET_S` | 0 | 批量总墙钟；0=不限 |
 | `KB_SQLITE_WAL` | 0 | 1=WAL |
+| `KB_SQLITE_TIMEOUT` | 30 | SQLite 连接 busy_timeout（秒） |
+| `KB_RAG_CONFIG` | 平台用户配置目录 | 共享数据根配置指针路径（测试/便携覆盖） |
 | `KB_ANSWER_DIR` | `~/.kb-rag/answers` | 答案页目录 |
 | `KB_REPO_URL` | 仓库地址 | source_note/答案页用 |
 
@@ -395,7 +399,7 @@ meta(key, value)          -- schema_version / parser rev / embed dim / state
 | 首次模型下载 | 107.7 s / 1,232,404,677 B（镜像通道） |
 | 关键词网络检索 | 3 条跨源结果 / 5.5 s（真网 Crossref+arXiv） |
 | 隔离 venv | 7.9 s 建环境；446 s 装依赖（`--no-cache-dir`） |
-| 测试 | 33 suite / 1174 断言 / ~177 s（快速档） |
+| 测试 | 35 suite / 1254 断言 / ~180 s（快速档；`--all` 38 suite / 1264 断言） |
 
 ---
 

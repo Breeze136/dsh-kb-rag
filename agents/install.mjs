@@ -16,6 +16,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import readline from "node:readline";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -47,7 +48,7 @@ const USAGE = `kb-rag 安装器（多 agent 适配层 · 契约见 agents/README
 选项:
   --agent <id>       目标适配器（默认 codex）
   --python <path>    指定解释器（默认探测 py -3 / python / python3，要求 ≥3.9）
-  --kb-root <path>   知识库目录（默认 $KB_RAG_ROOT 或 ~/.kb-rag）
+  --kb-root <path>   知识库目录（默认按共享 config.json / $KB_RAG_ROOT 解析；旧 ~/.kb-rag 需显式指定）
   --skip-pip         跳过 pip install（依赖已就绪时更快）
   --with-paper       另装 kb-paper 论文流水线依赖（PyYAML + python-docx，约 4.3 MB；
                      默认不装 —— 只做检索/问答不需要。装不上只警告，不影响检索）
@@ -154,7 +155,44 @@ function resolveKbRoot(options) {
   const fromOption = options.kbRoot ? path.resolve(options.kbRoot) : "";
   if (fromOption) return fromOption;
   const fromEnv = process.env.KB_RAG_ROOT ? path.resolve(process.env.KB_RAG_ROOT) : "";
-  return fromEnv || path.join(os.homedir(), ".kb-rag");
+  if (fromEnv) return fromEnv;
+  // 1.7.2 起与 DSH/MCP/CLI 共用 config.json；只有真实安装（非 dry-run/doctor）才允许首次写推荐默认。
+  let cfgPath = "";
+  if (process.env.KB_RAG_CONFIG) cfgPath = path.resolve(process.env.KB_RAG_CONFIG);
+  else if (process.platform === "win32") {
+    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    cfgPath = path.join(base, "kb-rag", "config.json");
+  } else {
+    const base = process.env.XDG_CONFIG_HOME ? path.resolve(process.env.XDG_CONFIG_HOME) : path.join(os.homedir(), ".config");
+    cfgPath = path.join(base, "kb-rag", "config.json");
+  }
+  const readCfg = () => {
+    try {
+      const raw = JSON.parse(String(fs.readFileSync(cfgPath, "utf8")).replace(/^\uFEFF/, ""));
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      if (raw.version !== undefined && raw.version !== 1) return null;
+      return raw;
+    } catch { return null; }
+  };
+  let cfg = readCfg();
+  if (cfg && typeof cfg.kb_root === "string" && cfg.kb_root.trim()) return path.resolve(path.dirname(cfgPath), cfg.kb_root.trim());
+  if (cfg && typeof cfg.data_root === "string" && cfg.data_root.trim()) return path.join(path.resolve(path.dirname(cfgPath), cfg.data_root.trim()), "kb");
+  if (options.mode === "install") {
+    const engine = path.join(PKG_ROOT, "kb_engine.py");
+    const pythons = [options.python, process.env.KB_PYTHON, "python", "python3"].filter((x) => typeof x === "string" && x.trim());
+    for (const py of pythons) {
+      try {
+        const out = spawnSync(py, [engine, "root", "ensure", "{}"], {
+          encoding: "utf8", env: process.env, cwd: os.tmpdir(), windowsHide: true, timeout: 60000,
+        });
+        if (out.status === 0 && out.stdout) {
+          const j = JSON.parse(String(out.stdout).trim().split(/\r?\n/).pop());
+          if (j && j.ok && typeof j.kb_root === "string" && j.kb_root) return j.kb_root;
+        }
+      } catch { /* try next interpreter / legacy fallback */ }
+    }
+  }
+  return path.join(os.homedir(), ".kb-rag");
 }
 
 async function confirm(question) {

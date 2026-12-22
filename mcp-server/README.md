@@ -99,7 +99,7 @@ python "<本仓库路径>/mcp-server/server.py"
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `KB_RAG_ROOT` | `~/.kb-rag` | 知识库默认目录（各工具可用 `kb_root` 参数覆盖）。**注意**：DSH 插件半边的默认库在**工作区 `.kb/`**，两边默认并不是同一个库；共用同一个库请显式对齐 |
+| `KB_RAG_ROOT` | 无（共享 `config.json`） | 显式覆盖知识库目录；未设时按 `%LOCALAPPDATA%\kb-rag\config.json`（POSIX `${XDG_CONFIG_HOME:-~/.config}/kb-rag/config.json`）的 `kb_root` / `data_root/kb` 解析，与 DSH / CLI 同一个默认库。各工具仍可用 `kb_root` 参数临时覆盖。`KB_RAG_CONFIG` 可改配置文件路径 |
 | `KB_RAG_PYTHON` | 当前解释器 `sys.executable` | 引擎所用 Python 解释器（默认用拉起本服务的解释器；显式设置可指向装有依赖的其它环境）|
 | `KB_ASYNC_THRESHOLD` | `25` | `kb_ingest` 待处理文件数超过即自动转后台的阈值 |
 | `KB_MCP_TOOLS` | 无 | 工具**白名单**（逗号或空格分隔）：只注册列出的工具，其余隔离 |
@@ -135,13 +135,13 @@ python "<本仓库路径>/mcp-server/server.py"
 3. 维护：`kb_stats()` / `kb_dedup()` / `kb_clear(confirm=true)`；补库用 `kb_fetch(identifiers=["DOI 或 arXiv ID"])` 下载 PDF（出版商优先：arXiv → 出版商正式版（落地页 `citation_pdf_url`，校园网/机构订阅可直接取得订阅版）→ 落地页 pdf 链接 → Unpaywall 开放获取（`UNPAYWALL_EMAIL`）→ Crossref；只做常规抓取，不绕过付费墙。下载目录可用 `target_dir` 覆盖；长批任务传 `budget_s`（秒，0=不限）让超预算的条目记成 skipped 而不是把整批掐断），再把 PDF 拖进 Zotero 或直接入库
 4. 文献目录：`kb_library(action="plan")` 先预览领域分布，确认后 `kb_library(action="build", target="<workspace>/kb-library")` 落成 `<领域>/<子领域>/作者 年 - 标题.pdf` 目录树 + `catalog.html` / `index.csv`。
 
-数据默认在 `~/.kb-rag/kb.sqlite`；多个 agent 共用同一个库，想要隔离就设不同的 `KB_RAG_ROOT` 或每次传 `kb_root`。
+数据默认在共享数据根的 `kb\kb.sqlite`（Windows 推荐 `<非系统固定盘>:\kb-rag-data\kb`，否则 `%LOCALAPPDATA%\kb-rag\data\kb`）；模型在同一数据根的 `models\huggingface\hub`（显式 `HF_HUB_CACHE`/`HUGGINGFACE_HUB_CACHE`/`HF_HOME` 仍优先）。查看实际路径用 `python kb_engine.py root show '{}'`；`root set '{"kb_root":"..."}'` 可改默认库。多个 agent 共用同一个库；想隔离可用不同的 `KB_RAG_ROOT`、`KB_RAG_CONFIG` 或每次 `kb_root`。
 
 ## 注意
 
 - MCP 无 UI，工具返回即纯文本（检索结果渲染成 markdown：来源 + `§章节 · p.N` 页码锚点 + DOI 链接；`deep` 模式另有 `↳ 引文补充` 的 `[Ref n]` 行与「关联文献」列表）
 - `kb_scope`（DSH 里的查询范围/严格模式）是 DSH 会话概念，MCP 版不含（见上面「功能隔离」）；严格性由调用方按来源自行把握。工具"不见了"先调 `kb_mcp_status` 看隔离原因
-- **默认库不是同一个库**：MCP 默认 `~/.kb-rag`，DSH 半边默认在工作区 `.kb/`。在 DSH 侧入库过的语料，MCP 侧要用 `kb_root` 指过去（或设 `KB_RAG_ROOT`）才看得见。`kb_mcp_status` 会报出**默认库的文档数**，并在检测到"当前工作目录下还有另一个库"时明确警告 —— 两个库都非空的情况最容易被忽略：读到的不是空结果，而是**另一批文献**
+- **默认库统一（1.7.2 起）**：MCP、DSH、CLI 默认都用共享数据根，不再是“MCP `~/.kb-rag` / DSH 工作区 `.kb`”。旧工作区 `.kb` 与 `~/.kb-rag` 不自动扫描；要读旧库底用 `kb_root` / `KB_RAG_ROOT` / `config.json` 显式指定。`kb_mcp_status` 会报默认库文档数，并在检测到当前目录另有旧库时提醒，但不会自动切换
 - **深度模式由调用方传参**：引擎侧 `kb_search` 默认 `quick`（不精排、不渲染引文关联与关联文献）、`kb_rag` 默认 `deep`（全链路）；未传的 `top_k` / `snippet` / `rerank` / `related` 按 depth 取模式化缺省，显式传参永远优先
 - 并发：引擎是单守护进程，`engine_client` 用 `asyncio.Lock` 把引擎请求串行化（一次仅一个在途），宿主并发触发的工具调用会在锁上排队，不会并发冲击引擎
 - MCP 与 DSH 插件并行维护：共用引擎与文档，本目录单独演进
@@ -158,5 +158,5 @@ python "<本仓库路径>/mcp-server/server.py"
 ## kb_library
 
 把库里 PDF 整理成按领域分类的目录树（默认硬链接落位），并生成 `catalog.html` / `index.csv` / `README.md`。
-`action=plan|stats` 只读；`action=build` 落盘。`min_score` 是归类阈值（默认 3，越大越保守；显式传 `0` 表示尽量归类，不会被当成"没传"）；`mode=hardlink|copy|symlink`；`prune=true|false|"force"`（force 连带清掉"源文件已不在"的旧落位）；库根放 `taxonomy.json` 可覆盖内置领域表。
+`action=plan|stats` 只读；`action=build` 落盘。`min_score` 是归类阈值（默认 3，越大越保守；显式传 `0` 表示尽量归类，不会被当成"没传"）；`mode=hardlink|copy|symlink`；`prune=true|false|"force"`（force 连带清掉"源文件已不在"的旧落位）；**不内置领域分类表或关键词**：没有 `<kb_root>/taxonomy.json` 时不自动归类、全部进 `00-uncategorized`；库根提供自己的 `taxonomy.json` 后才按关键词分类。
 展示形态与其他展示类工具一致：`format=auto`（非 TTY → markdown 摘要）/ `markdown` / `terminal` / `json`（结构化，含 `files` 明细）；`ok:false`（如库根不存在、action 非法）返回人话错误，不是裸 JSON。

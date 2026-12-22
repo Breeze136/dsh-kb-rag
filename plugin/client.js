@@ -91,13 +91,11 @@
     }
 
     function apply(ctx) {
-      const slots = ctx.get("slots");
-      if (slots === undefined) return;
-
       // 固定蓝引用块卡片样式内置随包分发：新用户无需另装样式插件；没有开关、不读写 localStorage。
       // 与 @local/quote-card 的 CSS 保持同一套取值；两边都装时同色重复注入无害。
+      // 先注入样式：不依赖 slots 服务是否可用；选择器用 [class*="markdown"] 兼容各版本根类名。
       const QUOTE_CARD_CSS = [
-        '[class*="_markdown"] blockquote{',
+        '[class*="markdown"] blockquote{',
         'font-family:"Times New Roman","Nimbus Roman",Georgia,"Songti SC","SimSun",serif!important;',
         'line-height:1.78!important;',
         'text-align:justify!important;',
@@ -110,7 +108,7 @@
         'padding:9px 14px 10px 15px!important;',
         'margin:10px 0!important;',
         '}',
-        '[class*="_markdown"] blockquote>p:first-child>strong:first-child{',
+        '[class*="markdown"] blockquote>p:first-child>strong:first-child{',
         'display:inline-block;',
         'background:rgba(74,140,247,.13);',
         'color:#2f6fd0;',
@@ -137,6 +135,10 @@
         } catch (e) { return null; }
       }
       applyQuoteCardCss();
+
+      // 引用块样式已经注入；后面的卡片需要 slots。拿不到就只保留样式，不影响引用块变蓝。
+      const slots = ctx.get("slots");
+      if (slots === undefined) return;
 
       const accent = "var(--ds-color-accent, #4a9eff)";
       const muted = "var(--ds-color-text-muted, #999)";

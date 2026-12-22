@@ -1,6 +1,6 @@
 {
   "name": "dsh-kb-rag-install",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "description": "One-command installer for dsh-kb-rag (local literature knowledge-base RAG for DSH): `npx dsh-kb-rag-install` does everything — Python deps, engine smoke test, pnpm, DSH plugin install+activate, model pre-download (auto HF mirror retry).",
   "type": "module",
   "bin": {
@@ -31,6 +31,6 @@
     "node": ">=18"
   },
   "dependencies": {
-    "dsh-kb-rag": "^1.7.1"
+    "dsh-kb-rag": "^1.7.2"
   }
 }

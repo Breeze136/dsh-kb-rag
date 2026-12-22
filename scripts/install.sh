@@ -7,7 +7,13 @@
 # 用法：./scripts/install.sh [--profile <name>] [--mirror <pip镜像>] [--models] [--no-models]
 #                            [--with-paper] [--dry-run] [--skip-pip] [--skip-node] [--skip-dsh]
 #                            [--venv-dir <dir>] [--no-venv] [--requirements <file>] [-y]
-#                            [--force-skills] [--unattended | -u]
+#                            [--force-skills] [--unattended | -u] [--data-root <dir>]
+#
+# --data-root <dir>：统一数据根（kb_root = <data_root>/kb，模型缓存 = <data_root>/models/huggingface/hub）。
+#   · 只在尚未配置时写入共享 config.json（经引擎 `root init`，推荐盘算法由引擎计算）；
+#   · 已有配置一律复用、不重复询问、不静默覆盖（要改：python kb_engine.py root set '{...}'）；
+#   · 交互安装且未给 --data-root 时询问一次（回车接受推荐默认）；
+#     --yes / --unattended / --from-dsh / --dry-run / CI / 非 TTY 不提问，用推荐默认（dry-run 不写配置）。
 #
 # --unattended（与 Windows 侧 -Unattended 等价）：无人值守
 #   · 不提问（隐含 -y）；可选步骤失败 / 超时 → `[!!] 跳过：原因` + 记 summary + 继续，不改退出码；
@@ -19,7 +25,9 @@
 #
 # 环境变量：KB_PYTHON（基础解释器）、KB_RAG_VENV（venv 目录）、DSH_HOME、
 #           PIP_INDEX_URL（pip 镜像）、HF_ENDPOINT（模型镜像）、KB_HF_MIRROR_FIRST=1（模型直接走镜像）、
-#           KB_EMBED_MODEL / KB_RERANK_MODEL、KB_INSTALL_TIMEOUT（覆盖单步超时秒数）。
+#           KB_EMBED_MODEL / KB_RERANK_MODEL、KB_INSTALL_TIMEOUT（覆盖单步超时秒数）、
+#           HF_HUB_CACHE / HUGGINGFACE_HUB_CACHE / HF_HOME（显式设置时优先，安装器不覆盖）、
+#           KB_RAG_CONFIG（覆盖共享 config.json 的路径，测试/便携用）。
 #
 # 与 Windows 侧（scripts/install.ps1）等价，能力差异只有三处，都如实写在输出里：
 #   1) 没有 DSH 桌面安装目录可推导（Windows 从运行中的 DeepSeek Harness.exe 推），
@@ -39,8 +47,9 @@ step()   { printf '\n%s== %s%s\n' "$BOLD$CYAN" "$*" "$RESET"; }
 info()   { printf '%s     %s%s\n' "$DIM" "$*" "$RESET"; }
 die()    { fail "$*"; exit 1; }
 
-DRY_RUN=0; SKIP_PIP=0; SKIP_NODE=0; SKIP_DSH=0; WITH_PAPER=0; WANT_MODELS=0; NO_MODELS=0; ASSUME_YES=0
-NO_VENV=0; VENV_DIR=""; REQUIREMENTS=""; UNATTENDED=0
+DRY_RUN=0; SKIP_PIP=0; SKIP_NODE=0; SKIP_DSH=0; WITH_PAPER=0; FROM_DSH=0; NO_MODELS=0; ASSUME_YES=0
+NO_VENV=0; VENV_DIR=""; REQUIREMENTS=""; UNATTENDED=0; DATA_ROOT=""
+DATA_ROOT_ACTIVE=""; KB_ROOT_ACTIVE=""; HF_CACHE_ACTIVE=""; HF_CACHE_SOURCE=""
 FORCE_SKILLS="${FORCE_SKILLS:-0}"   # 1 = 覆盖 <DSH_HOME>/skills 里本地改过的同名技能（等价 --force-skills）
 PROFILE=""; MIRROR="${PIP_INDEX_URL:-}"
 EMBED_MODEL="${KB_EMBED_MODEL:-BAAI/bge-small-zh-v1.5}"
@@ -58,7 +67,7 @@ usage() {
 
   --profile <name>      DSH profile（不传则自动检测 $DSH_HOME/profiles）
   --mirror <url>        pip 镜像（失败自动换清华源重试一次）
-  --models              预下载嵌入 + 精排模型（embed 95MB + rerank 1.1GB）
+  --models              默认预下载嵌入 + 精排模型（embed 95MB + rerank 1.1GB）
   --no-models           跳过模型预下载（首次检索时再下；--unattended 下被忽略，模型是 MUST 档）
   --with-paper          一并装 kb-paper 论文流水线依赖（PyYAML + python-docx，约 4.3 MB；默认不装）
   --with-docx           --with-paper 的旧别名（早期只装 python-docx，现已并入同一组）
@@ -69,6 +78,9 @@ usage() {
   --venv-dir <dir>      venv 目录（默认 <DSH_HOME>/kb-rag/venv）
   --no-venv             不建 venv，依赖装进基础解释器（旧行为）
   --requirements <file> 指定 requirements.txt
+  --data-root <dir>     统一数据根（首次初始化时写入；已有配置复用、不静默覆盖）。
+                        库 = <dir>/kb，模型缓存 = <dir>/models/huggingface/hub。
+                        不给时：交互安装询问一次（回车接受推荐默认）；非交互用推荐默认。
   --force-skills        覆盖 <DSH_HOME>/skills 里本地改动过的同名技能（默认保留本地版本；等价 FORCE_SKILLS=1）
   -y, --yes             免交互（只管不提问；要"失败继续 + 写总结 + 模型必成"请用 --unattended）
   -u, --unattended      无人值守：可选步骤失败/超时跳过并记录、CORE 重试一次、模型必须就绪
@@ -81,7 +93,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --profile)      PROFILE="${2:-}"; shift 2 ;;
     --mirror)       MIRROR="${2:-}"; shift 2 ;;
-    --models)       WANT_MODELS=1; shift ;;
+    --models)       shift ;; # 默认完整安装，兼容旧入口
+    --from-dsh)     FROM_DSH=1; UNATTENDED=1; ASSUME_YES=1; SKIP_DSH=1; SKIP_NODE=1; shift ;;
     --no-models)    NO_MODELS=1; shift ;;
     --with-paper|--with-docx) WITH_PAPER=1; shift ;;
     --dry-run)      DRY_RUN=1; shift ;;
@@ -92,6 +105,7 @@ while [ $# -gt 0 ]; do
     --no-venv)      NO_VENV=1; shift ;;
     --venv)         : ;; # 兼容旧命令行：1.7.0 起 venv 默认就建
     --requirements) REQUIREMENTS="${2:-}"; shift 2 ;;
+    --data-root)    DATA_ROOT="${2:-}"; shift 2 ;;
     --force-skills) FORCE_SKILLS=1; shift ;;
     -y|--yes)       ASSUME_YES=1; shift ;;
     -u|--unattended) UNATTENDED=1; ASSUME_YES=1; shift ;;
@@ -108,7 +122,6 @@ if [ "$UNATTENDED" -eq 1 ]; then
     warn "--no-models 与 --unattended 冲突：无人值守要求模型就绪，已忽略 --no-models（模型是 MUST 档）"
     NO_MODELS=0
   fi
-  WANT_MODELS=1
 fi
 
 [ -f "$ENGINE" ] || die "kb_engine.py not found at: $ENGINE"
@@ -162,9 +175,10 @@ write_summary() { # write_summary <exit_code>
   : > "$tsv" 2>/dev/null || return 0
   for i in ${STEPS[@]+"${STEPS[@]}"}; do printf '%s\n' "$i" >> "$tsv"; done
   if [ -n "${PY_BIN:-}" ] && [ -x "${PY_BIN:-}" ]; then
-    "$PY_BIN" - "$tsv" "$SUMMARY_FILE" "$rc" "$dur" "$UNATTENDED" "${LOG_FILE:-}" "$MODELS_READY" "${MODEL_ERROR:-}" "${MODELS_ATTEMPTS:-}" <<'PYEOF' || true
+    "$PY_BIN" - "$tsv" "$SUMMARY_FILE" "$rc" "$dur" "$UNATTENDED" "${LOG_FILE:-}" "$MODELS_READY" "${MODEL_ERROR:-}" "${MODELS_ATTEMPTS:-}" \
+      "${DATA_ROOT_ACTIVE:-}" "${KB_ROOT_ACTIVE:-}" "${HF_CACHE_ACTIVE:-}" "${HF_CACHE_SOURCE:-}" <<'PYEOF' || true
 import json, sys
-tsv, out, rc, dur, unattended, log, models_ready, model_error, attempts = sys.argv[1:10]
+tsv, out, rc, dur, unattended, log, models_ready, model_error, attempts, data_root, kb_root, hf_cache, hf_source = sys.argv[1:14]
 steps = []
 with open(tsv, encoding="utf-8") as fh:
     for line in fh:
@@ -197,7 +211,8 @@ doc = {
                 for s in steps if s["status"] == "skipped"],
     "failed": [{"name": s["name"], "tier": s["tier"], "reason": s["detail"], "ms": s["ms"]}
                for s in steps if s["status"] == "failed"],
-    "notes": [],
+    "notes": ([("数据根：" + data_root + " · kb_root：" + kb_root + " · 模型缓存：" + hf_cache + "（来源：" + hf_source + "）")]
+              if data_root else []),
 }
 with open(out, "w", encoding="utf-8") as fh:
     json.dump(doc, fh, ensure_ascii=False, indent=1)
@@ -228,6 +243,15 @@ finish_and_exit() { # finish_and_exit <exit_code>
   exit "$rc"
 }
 
+write_setup_state() {
+  mkdir -p "$KB_HOME" || return 1
+  printf '{"status":"%s","at":%s}\n' "$1" "$2" > "$KB_HOME/setup-state.json.$$.tmp" &&
+    mv -f "$KB_HOME/setup-state.json.$$.tmp" "$KB_HOME/setup-state.json"
+}
+if [ "$DRY_RUN" -eq 0 ]; then
+  write_setup_state pending 0 || die "无法记录安装状态"
+fi
+
 # --unattended 的"全文 tee"：脚本自己的输出 + 所有子命令输出都进 install-<ts>.log。
 # 用进程替换而不是把每条命令都接 tee：代码不用为日志改形状，子命令输出也自动进日志。
 if [ "$UNATTENDED" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
@@ -248,6 +272,9 @@ BANNER
 printf '%s' "$RESET"
 
 [ "$DRY_RUN" -eq 1 ] && warn "--dry-run: 只打印将执行的动作（不建 venv、不装依赖、不写文件；连日志/总结都不写）"
+if [ "$NO_MODELS" -eq 0 ]; then
+  info "包含 Python 依赖和两个模型（共约 1.2 GB）。请保持 DSH 打开，等临时 PDF 验收成功后再入库。"
+fi
 info "DSH_HOME：$DSH_HOME_DIR"
 info "python.txt：$PYTHON_TXT"
 info "依赖清单：${REQUIREMENTS:-内置包列表（没找到 requirements.txt）}"
@@ -326,6 +353,177 @@ fi
 step_ok "定位 Python" core "$BASE_PY" "$(( (SECONDS - T0) * 1000 ))"
 info "Unix 侧不推导 DSH 桌面安装目录（那是 Windows 的进程/注册表路径）；只认 PATH 与 \$DSH_HOME/dsh-runtimes"
 
+# ---------------------------------------------------------------- 1.5/6 统一数据根
+
+# 解析与推荐盘算法全部交给引擎 root 命令（不在 bash 里重写一套）：
+#   python kb_engine.py root show '{"action":"show"}'
+#   python kb_engine.py root init '<JSON>'   （payload: {"action":"init","data_root":"..."}）
+root_parse_json() {
+  # stdin（引擎输出，可能混有日志行）→ 单行 JSON；取整段或最后一条可解析的 JSON 对象。
+  "$BASE_PY" -c 'import json,sys
+raw = sys.stdin.read()
+obj = None
+try:
+    obj = json.loads(raw)
+except Exception:
+    for line in reversed(raw.splitlines()):
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+            break
+        except Exception:
+            continue
+if obj is None:
+    sys.exit(2)
+sys.stdout.write(json.dumps(obj, ensure_ascii=False))' 2>/dev/null
+}
+
+ROOT_JSON=""; ROOT_RAW=""; ROOT_RC=1
+root_call() {
+  # root_call <show|init> [data_root]：结果放 ROOT_JSON / ROOT_RAW / ROOT_RC。
+  local action="$1" droot="${2:-}" payload out rc parsed
+  if [ "$action" = "init" ]; then
+    payload=$("$BASE_PY" -c 'import json,sys
+sys.stdout.write(json.dumps({"action": "init", "data_root": sys.argv[1]}))' "$droot") || payload=""
+    if [ -z "$payload" ]; then ROOT_JSON=""; ROOT_RAW=""; ROOT_RC=1; return 1; fi
+    out=$("$BASE_PY" -B "$ENGINE" root init "$payload" 2>&1); rc=$?
+  else
+    out=$("$BASE_PY" -B "$ENGINE" root show '{"action":"show"}' 2>&1); rc=$?
+  fi
+  ROOT_RAW="$out"; ROOT_RC="$rc"
+  parsed=$(printf '%s' "$out" | root_parse_json)
+  if [ -z "$parsed" ]; then ROOT_JSON=""; ROOT_RC=1; return 1; fi
+  ROOT_JSON="$parsed"
+  return 0
+}
+
+root_get() {
+  # root_get <顶层字段>：从 ROOT_JSON 取值；布尔输出 true/false，缺失输出空行。
+  printf '%s' "$ROOT_JSON" | KBRAG_ROOT_KEY="$1" "$BASE_PY" -c 'import json,os,sys
+try:
+    obj = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(0)
+cur = obj
+for part in os.environ.get("KBRAG_ROOT_KEY", "").split("."):
+    cur = cur.get(part) if isinstance(cur, dict) else None
+if cur is None:
+    print("")
+elif isinstance(cur, bool):
+    print("true" if cur else "false")
+elif isinstance(cur, (dict, list)):
+    print(json.dumps(cur, ensure_ascii=False))
+else:
+    print(str(cur))'
+}
+
+step "1.5/6 数据根配置（kb_root 与模型缓存共用一个数据根）"
+T0=$SECONDS
+ROOT_CONFIG_PATH=""
+if ! root_call show; then
+  _why="读取数据根配置失败：$(root_get error)$(printf '%s' "$ROOT_RAW" | tail -c 300)"
+  fail "$_why"
+  core_fail "数据根配置" "$_why" "$(( (SECONDS - T0) * 1000 ))"
+elif [ "$(root_get ok)" != "true" ]; then
+  _why="读取数据根配置失败：$(root_get error)"
+  fail "$_why"
+  core_fail "数据根配置" "$_why" "$(( (SECONDS - T0) * 1000 ))"
+else
+  # 注意：第一次 root show 在 export HF_HUB_CACHE 之前调用，来源不会被误报成 env。
+  ROOT_CONFIG_PATH=$(root_get config_path)
+  _root_warnings=$(root_get warnings)
+  if [ -n "$_root_warnings" ] && [ "$_root_warnings" != "[]" ] && [ "$_root_warnings" != "null" ]; then
+    warn "数据根配置提示：$_root_warnings"
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    if [ -n "$DATA_ROOT" ]; then
+      _plan_root="$DATA_ROOT"
+    elif [ "$(root_get config_exists)" = "true" ]; then
+      _plan_root=$(root_get data_root)
+    else
+      _plan_root=$(root_get recommended_data_root)
+    fi
+    info "dry-run：数据根将使用 $_plan_root（未写配置；config=$ROOT_CONFIG_PATH）"
+    step_skip "数据根配置" core "dry-run：未写配置（计划 $_plan_root）"
+  elif [ "$(root_get config_exists)" = "true" ]; then
+    # 已有配置：一律复用，不重复询问、不静默覆盖。
+    _active=$(root_get data_root)
+    ok "复用已有数据根配置：$_active（$ROOT_CONFIG_PATH）"
+    if [ -n "$DATA_ROOT" ]; then
+      _want="$DATA_ROOT"; while [ "${_want%/}" != "$_want" ]; do _want="${_want%/}"; done
+      while [ "${_want%\\}" != "$_want" ]; do _want="${_want%\\}"; done
+      _have="$_active"; while [ "${_have%/}" != "$_have" ]; do _have="${_have%/}"; done
+      while [ "${_have%\\}" != "$_have" ]; do _have="${_have%\\}"; done
+      if [ "$_want" != "$_have" ]; then
+        warn "--data-root 指定了 $DATA_ROOT，但已有配置是 $_active：复用已有配置、不静默覆盖。要改请运行 python kb_engine.py root set '{\"data_root\":\"...\"}'"
+      fi
+    fi
+    step_ok "数据根配置" core "复用 $_active" "$(( (SECONDS - T0) * 1000 ))"
+  else
+    _target=""; _how=""
+    if [ -n "$DATA_ROOT" ]; then
+      _target="$DATA_ROOT"; _how="--data-root"
+    elif [ "$UNATTENDED" -eq 0 ] && [ "$ASSUME_YES" -eq 0 ] && [ "$FROM_DSH" -eq 0 ] && [ -t 0 ] && [ -z "${CI:-}" ]; then
+      _rec=$(root_get recommended_data_root)
+      info "推荐数据根：$_rec"
+      info "kb_root 将是 $_rec/kb；模型缓存将是 $_rec/models/huggingface/hub"
+      info "直接回车接受推荐值，或输入一个绝对路径（以后可用 root set 修改）。"
+      printf '  数据根路径: '
+      _ans=""
+      IFS= read -r _ans || true
+      _ans=$(printf '%s' "$_ans" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      if [ -n "$_ans" ]; then _target="$_ans"; else _target="$_rec"; fi
+      _how="交互选择"
+    else
+      _target=$(root_get recommended_data_root); _how="推荐默认（非交互）"
+    fi
+    info "初始化数据根：$_target（$_how）"
+    ROOT_JSON=""   # 防止 init 失败时误读上一次 show 的 ok
+    if ! root_call init "$_target" || [ "$(root_get ok)" != "true" ]; then
+      _why="初始化数据根配置失败：$(root_get error)$(printf '%s' "$ROOT_RAW" | tail -c 300)"
+      fail "$_why"
+      core_fail "数据根配置" "$_why" "$(( (SECONDS - T0) * 1000 ))"
+    else
+      if [ "$(root_get created)" = "false" ]; then
+        warn "写入时发现已有配置（未修改）：$(root_get data_root)；复用已有配置"
+      else
+        ok "已写入数据根配置：$(root_get data_root)（$(root_get config_path)）"
+      fi
+      # 重新 show 一次，以引擎最终解析出的 kb_root / hf_hub_cache 为准。
+      if ! root_call show || [ "$(root_get ok)" != "true" ]; then
+        warn "初始化后重新读取数据根状态失败：$(root_get error)$(printf '%s' "$ROOT_RAW" | tail -c 300)"
+      fi
+      step_ok "数据根配置" core "初始化 $(root_get data_root)" "$(( (SECONDS - T0) * 1000 ))"
+    fi
+  fi
+fi
+
+if [ -n "${ROOT_JSON:-}" ] && [ "$(root_get ok)" = "true" ] && [ -n "$(root_get data_root)" ]; then
+  DATA_ROOT_ACTIVE=$(root_get data_root)
+  KB_ROOT_ACTIVE=$(root_get kb_root)
+  HF_CACHE_ACTIVE=$(root_get hf_hub_cache)
+  KB_ROOT_SOURCE=$(root_get kb_root_source)
+  HF_CACHE_SOURCE=$(root_get hf_hub_cache_source)
+  HF_EXPLICIT=0
+  if [ -n "${HF_HUB_CACHE:-}" ] || [ -n "${HUGGINGFACE_HUB_CACHE:-}" ] || [ -n "${HF_HOME:-}" ]; then HF_EXPLICIT=1; fi
+  # 只在三个环境变量都没显式设置时导出 HF_HUB_CACHE：模型下载 / 校验 / 验收 / offline_setup
+  # 的 Python 子进程（含 huggingface_hub.constants）都读到同一个缓存根。
+  if [ "$HF_EXPLICIT" -eq 0 ] && [ -n "$HF_CACHE_ACTIVE" ]; then
+    export HF_HUB_CACHE="$HF_CACHE_ACTIVE"
+  fi
+  info "数据根：$DATA_ROOT_ACTIVE（config=$ROOT_CONFIG_PATH）"
+  info "kb_root：$KB_ROOT_ACTIVE（来源：$KB_ROOT_SOURCE）"
+  if [ "$HF_EXPLICIT" -eq 1 ]; then
+    info "模型缓存：$HF_CACHE_ACTIVE（来源：$HF_CACHE_SOURCE；沿用显式环境变量，不覆盖）"
+  elif [ "$DRY_RUN" -eq 0 ]; then
+    info "模型缓存：$HF_CACHE_ACTIVE（来源：$HF_CACHE_SOURCE；已为本安装进程 export HF_HUB_CACHE，子进程同步生效）"
+  else
+    info "模型缓存：$HF_CACHE_ACTIVE（来源：$HF_CACHE_SOURCE）"
+  fi
+fi
+
 # ---------------------------------------------------------------- 2/6 venv + 依赖
 
 resolve_venv_dir() {
@@ -371,7 +569,7 @@ pip_step() {
   # pip_step <name> <spec...>：实时回显 + 落盘日志 + 退出码。返回 0/1。
   local name="$1"; shift
   local log="$LOG_DIR/pip-$name.log" rc
-  local -a args=(-m pip install --disable-pip-version-check --no-input "$@")
+  local -a args=(-m pip install --disable-pip-version-check --no-input --timeout 60 --retries 4 --progress-bar off --no-compile "$@")
   [ -n "$MIRROR" ] && args+=(-i "$MIRROR")
   if [ "$DRY_RUN" -eq 1 ]; then
     info "[dry-run] $PY_BIN ${args[*]}"
@@ -392,7 +590,7 @@ dep_state() {
   # 逐模块 importlib.find_spec（不 import，避免 torch 拖慢）；输出 "mod=ok|miss:..." 每行一条。
   "$PY_BIN" - <<'PY' 2>/dev/null
 import importlib.util as u
-for m in ("fitz", "numpy", "faiss", "sentence_transformers", "mcp"):
+for m in ("fitz", "numpy", "faiss", "sentence_transformers", "PIL", "torch", "mcp"):
     print(m + "=" + ("ok" if u.find_spec(m) else "miss"))
 PY
 }
@@ -403,16 +601,6 @@ PY_BIN="$BASE_PY"
 VENV_FAILED=0
 if [ "$NO_VENV" -eq 1 ]; then
   warn "--no-venv：依赖装进基础解释器（$BASE_PY）—— 旧行为，可能影响该解释器里的其它项目"
-  # 与 PS 侧 -NoVenv 对齐：解释器同样写进 python.txt（插件读的就是它）。
-  # 旧版这里只警告不写，结尾却宣称"也写在 python.txt" → 按 kb-release 验收会失败（评审 P2-4）。
-  if [ "$DRY_RUN" -eq 1 ]; then
-    step_skip "写 python.txt" core "dry-run：未写（会写 $PYTHON_TXT，指向基础解释器）"
-  elif write_python_txt "$BASE_PY"; then
-    step_ok "写 python.txt" core "$PYTHON_TXT（指向基础解释器）" "$(( (SECONDS - T0) * 1000 ))"
-  else
-    fail "写 python.txt 失败：$PYTHON_TXT"
-    core_fail "写 python.txt" "写不了 $PYTHON_TXT" "$(( (SECONDS - T0) * 1000 ))"
-  fi
 elif [ "$DRY_RUN" -eq 1 ]; then
   vdir=$(resolve_venv_dir)
   info "dry-run：将建/复用 venv $vdir 并在其中装依赖"
@@ -448,12 +636,6 @@ else
   fi
   if [ "$VENV_FAILED" -eq 0 ]; then
     step_ok "独立环境（venv）" core "$vdir" "$(( (SECONDS - T0) * 1000 ))"
-    if write_python_txt "$PY_BIN"; then
-      step_ok "写 python.txt" core "$PYTHON_TXT" "$(( (SECONDS - T0) * 1000 ))"
-    else
-      fail "写 python.txt 失败：$PYTHON_TXT"
-      core_fail "写 python.txt" "写不了 $PYTHON_TXT" "$(( (SECONDS - T0) * 1000 ))"
-    fi
   else
     step_skip "写 python.txt" core "venv 没建起来：不写指向它的 python.txt"
   fi
@@ -490,7 +672,7 @@ else
     state=$(dep_state)
     missing=$(printf '%s\n' "$state" | grep -v '=ok$' | cut -d= -f1 | tr '\n' ' ')
     if [ -z "${missing// /}" ]; then
-      ok "依赖齐全（$PY_BIN）：fitz / numpy / faiss / sentence_transformers / PIL / mcp"
+      ok "依赖齐全（$PY_BIN）：fitz / numpy / faiss / sentence_transformers / torch / PIL / mcp"
     else
       warn "复检缺失：$missing→ 逐项补装"
       for mod in $missing; do
@@ -499,6 +681,7 @@ else
           faiss) specs=("faiss-cpu>=1.8") ;;
           sentence_transformers) specs=("sentence-transformers>=3.0") ;;
           PIL) specs=("Pillow>=10") ;;
+          torch) specs=("torch") ;;
           numpy) specs=("numpy>=1.24") ;;
           mcp) specs=("mcp>=1.2.0,<2") ;;
           *) specs=() ;;
@@ -550,7 +733,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
 elif [ -z "${PY_BIN:-}" ]; then
   step_skip "引擎冒烟" optional "没有可用解释器"
 else
-  SMOKE_TMP=$(mktemp -d)
+  SMOKE_BASE="$KB_HOME/tmp"
+  if mkdir -p "$SMOKE_BASE" 2>/dev/null; then SMOKE_TMP=$(mktemp -d "$SMOKE_BASE/kbrag-smoke.XXXXXX" 2>/dev/null || mktemp -d); else SMOKE_TMP=$(mktemp -d); fi
   out=$(printf '{"kb_root":"%s"}' "$SMOKE_TMP/kb" | run_with_timeout "$SMOKE_TIMEOUT" "$PY_BIN" "$ENGINE" stats 2>&1)
   smoke_rc=$?
   if [ "$smoke_rc" -eq 124 ]; then
@@ -700,7 +884,7 @@ elif [ "$PROFILE" = "desktop" ]; then
   # DSH 桌面的 desktop profile 由 Electron 应用独占管理，外部 dsh CLI 会报
   # "managed exclusively by the Electron application"；插件必须从面板安装。
   warn "DSH 桌面插件需在应用内安装（desktop profile 不允许外部 CLI 修改）"
-info "请打开 DSH：设置 → 插件 → 添加插件 → 输入 dsh-kb-rag@1.7.1（或项目地址 https://github.com/Breeze136/dsh-kb-rag）→ 安装 → 完全退出并重开 DSH。"
+  info "请等安装器验收完成，再到设置 → 插件中安装并启用对应版本的 dsh-kb-rag，随后重启 DSH。"
   step_skip "DSH 插件安装" core "desktop profile 由 DSH 桌面独占管理，需在 设置 → 插件 → 添加插件 中安装"
 elif [ -z "$DSH_BIN" ]; then
   warn "跳过插件安装（无 dsh CLI）"
@@ -732,7 +916,9 @@ step "5.5/6 安装会话级技能（<DSH_HOME>/skills）"
 SKILL_SRC="$REPO_DIR/skills"
 [ -d "$SKILL_SRC" ] || SKILL_SRC="$REPO_DIR/docs/skills"
 SKILL_DST="$DSH_HOME_DIR/skills"
-if [ ! -d "$SKILL_SRC" ]; then
+if [ "$FROM_DSH" -eq 1 ]; then
+  step_skip "会话级技能" optional "由已加载的插件提供"
+elif [ ! -d "$SKILL_SRC" ]; then
   _why="包内缺 skills/ 目录（$SKILL_SRC）—— 跳过技能安装；用最新版重装可修复"
   warn "$_why"
   step_skip "会话级技能" optional "$_why"
@@ -806,16 +992,6 @@ fi
 
 # ---------------------------------------------------------------- 6/6 模型（MUST，绝不许跳）
 
-model_cached() {
-  local root dir
-  if [ -n "${HF_HOME:-}" ]; then root="$HF_HOME"
-  elif [ -n "${HF_HUB_CACHE:-}" ]; then root="$HF_HUB_CACHE"
-  else root="${XDG_CACHE_HOME:-$HOME/.cache}/huggingface"; fi
-  # HF 缓存目录把 model ID 的 '/' 换成 '--'（双连字符）
-  dir="$root/hub/models--$(printf '%s' "$1" | sed 's|/|--|g')"
-  [ -e "$dir" ]
-}
-
 hf_reachable() {
   # 3 秒探针：用当前解释器做 TCP connect（curl 未必装；python 一定有）
   "$PY_BIN" - <<'PY' >/dev/null 2>&1
@@ -834,10 +1010,9 @@ PY
 
 step "6/6 嵌入 / 精排模型"
 T0=$SECONDS
-EMBED_CACHED=0; RERANK_CACHED=0
-model_cached "$EMBED_MODEL" && EMBED_CACHED=1
-model_cached "$RERANK_MODEL" && RERANK_CACHED=1
-if [ "$EMBED_CACHED" -eq 1 ] && [ "$RERANK_CACHED" -eq 1 ]; then
+if [ "$FATAL" -ne 0 ]; then
+  finish_and_exit 1
+elif [ "$DRY_RUN" -eq 0 ] && [ -n "$PY_BIN" ] && "$PY_BIN" -B "$SCRIPT_DIR/lib/verify_install.py" --cache; then
   ok "模型已在本机缓存，无需下载"
   MODELS_READY=1
   step_ok "模型准备" must "已缓存" "$(( (SECONDS - T0) * 1000 ))"
@@ -845,11 +1020,8 @@ elif [ "$DRY_RUN" -eq 1 ]; then
   warn "dry-run：跳过模型下载"
   step_skip "模型准备" must "dry-run：未执行下载（dry-run 的 models_ready 不计入退出码）"
 elif [ "$NO_MODELS" -eq 1 ]; then
-  warn "--no-models：跳过预下载（首次检索时自动下载约 1.2GB：embed 95MB + rerank 1.1GB）"
+  warn "--no-models：跳过预下载，首次入库前请运行 /kb setup 完成安装"
   step_skip "模型准备" must "按 --no-models 跳过（仅交互模式允许；无人值守不允许）"
-elif [ "$WANT_MODELS" -eq 0 ]; then
-  warn "模型未全部缓存（embed 95MB + rerank 1.1GB）。加 --models 现在下载；--unattended 会自动下载"
-  step_skip "模型准备" must "未加 --models：首次检索时自动下载"
 elif [ -z "${PY_BIN:-}" ]; then
   MODEL_ERROR="没有可用解释器，无法下载模型"
   fail "$MODEL_ERROR"
@@ -874,7 +1046,7 @@ else
     LAST_MODE="$mode"
     MODELS_ATTEMPTS="${MODELS_ATTEMPTS:+$MODELS_ATTEMPTS,}$mode"
     info "模型通道 $mode"
-    payload=$(printf '{"kb_root":"%s","roles":["embed","rerank"],"mirror":"%s"}' "$HOME/.kb-rag" "$mode")
+    payload=$("$PY_BIN" -c 'import json,sys;print(json.dumps({"kb_root":sys.argv[1],"roles":["embed","rerank"],"mirror":sys.argv[2]}))' "$KB_HOME/setup-kb" "$mode") || finish_and_exit 1
     mkdir -p "$LOG_DIR"
     if "$PY_BIN" "$ENGINE" models_download "$payload" 2>&1 | tee "$LOG_DIR/models-download-$mode.log"; then
       MODELS_OK=1
@@ -896,29 +1068,42 @@ else
   fi
 fi
 
-# ---------------------------------------------------------------- summary
-
-printf '\n%s' "$BOLD"
-echo "──────────────────────────────────────────────"
-printf '安装完成%s\n' "$RESET"
-[ "$DRY_RUN" -eq 0 ] || printf '%s(dry-run 演练，未做任何变更)%s\n' "$YELLOW" "$RESET"
-cat <<NEXT
-下一步：
-  1. 重启 DSH，打开一个新会话 —— $EXPECT_TOOLS 个 kb_* 工具自动注册
-  2. 首次检索会弹出查询范围选择（封闭库 / 库+全网 / 仅全网）
-  3. 入库：对话里说“把 <文献目录> 入库”（kb_ingest）或“同步 Zotero”（kb_zotero）
-  4. 提问：“石墨烯是怎么用化学气相沉积合成的？”（kb_rag，自动带 DOI 引用）
-
-解释器（插件读的就是它，也写在 python.txt）：${PY_BIN:-<未定位>}
-依赖日志目录：$LOG_DIR
-
-受限网络提示：pip 加速   ./scripts/install.sh --mirror https://pypi.tuna.tsinghua.edu.cn/simple
-              模型镜像   export KB_HF_MIRROR_FIRST=1 或 HF_ENDPOINT=https://hf-mirror.com
-NEXT
-
-# 无人值守但没有可跳过的步骤时也要留一行成功结论；模型未 ready 已经置 FATAL=1
-if [ "$UNATTENDED" -eq 1 ] && [ "$FATAL" -eq 0 ] && [ "$MODELS_READY" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
-  fail "无人值守没有拿到就绪的模型（models_ready=false）：按契约 exit 1"
-  FATAL=1
+if [ "$FATAL" -ne 0 ]; then finish_and_exit 1; fi
+if [ "$DRY_RUN" -eq 1 ]; then
+  info "演练结束，未做任何变更"
+  finish_and_exit 0
+fi
+if [ "$MODELS_READY" -eq 1 ]; then
+  step "验收 PDF 入库、向量检索和重排"
+  T0=$SECONDS
+  if ! "$PY_BIN" -B "$SCRIPT_DIR/lib/verify_install.py"; then
+    MODELS_READY=0
+    MODEL_ERROR="临时 PDF 离线检索验收失败"
+    step_fail "离线检索验收" core "$MODEL_ERROR"
+    finish_and_exit 1
+  fi
+  step_ok "离线检索验收" core "PDF / 向量 / 混合检索 / 重排" "$(( (SECONDS - T0) * 1000 ))"
+elif [ "$UNATTENDED" -eq 1 ]; then
+  finish_and_exit 1
+fi
+if write_python_txt "$PY_BIN"; then
+  step_ok "写 python.txt" core "$PYTHON_TXT"
+else
+  step_fail "写 python.txt" core "写不了 $PYTHON_TXT"
+  finish_and_exit 1
+fi
+if [ "$MODELS_READY" -eq 0 ]; then
+  warn "已跳过模型和验收。首次入库前请运行 /kb setup 完成安装。"
+else
+  state=restart
+  if [ "$FROM_DSH" -eq 1 ]; then state=verified; fi
+  finished_ms=$("$PY_BIN" -c 'import time;print(time.time_ns()//1000000)') || finish_and_exit 1
+  write_setup_state "$state" "$finished_ms" || finish_and_exit 1
+  ok "安装完成，临时 PDF 入库、混合检索和重排均已通过"
+  if [ "$FROM_DSH" -eq 1 ]; then
+    printf "KB_RAG_SETUP_OK\n"
+  else
+    info "请确认插件已安装并启用。完全退出并重开 DSH，在新会话输入 /kb status 确认已加载 $EXPECT_TOOLS 个 kb_* 工具后再入库。"
+  fi
 fi
 finish_and_exit "$FATAL"

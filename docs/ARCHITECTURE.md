@@ -1,4 +1,4 @@
-# kb-rag 1.7.1 · 项目框架与代码图
+# kb-rag 1.7.2 · 项目框架与代码图
 
 > 一句话：**一套 Python 引擎 + 三种交付面（DSH 插件 / MCP server / 各宿主适配器）+ 一个 SQLite 库 + 两个本地模型**。
 > 所有检索、嵌入、精排都在本机完成；插件层只负责「把工具暴露给模型、把结果渲染给人看」。
@@ -79,7 +79,7 @@ kb-rag/
 │   ├─ host.js                      # 15 工具、/kb 命令、会话状态、jobs、进度桥、fs
 │   └─ client.js                    # 工具卡片、进度条、失败态、固定蓝引用块卡片（无开关）
 │
-├─ npm-package/                     ★ 发布的 dsh-kb-rag@1.7.1（static 插件）
+├─ npm-package/                     ★ 发布的 dsh-kb-rag@1.7.2（static 插件）
 │   ├─ lib/index.js                 # 静态宿主半边（与 plugin/host.js 同构）
 │   ├─ lib/client.js                # 静态客户端半边
 │   ├─ lib/guidance.js              # 提示层规则源（description/result/session）
@@ -88,7 +88,7 @@ kb-rag/
 │   └─ package.json                 # dsh.bundle + dsh.client
 │
 ├─ mcp-server/                      ★ MCP 交付面
-│   ├─ server.py                    # FastMCP：12 业务工具 + kb_mcp_status
+│   ├─ server.py                    # FastMCP：13 个业务工具 + kb_mcp_status（注册 14）
 │   ├─ engine_client.py             # 常驻 serve 子进程 + JSONL 协议 + 超时重启
 │   ├─ availability.py              # 缺依赖时隔离工具（并说明原因）
 │   ├─ render_terminal.py           # TUI 卡片（框线/宽度/降级）
@@ -111,7 +111,7 @@ kb-rag/
 │
 ├─ tests/                           ★ 质量门
 │   ├─ run.py / framework.py / guards.py
-│   └─ suites/                      # 25 套：static/engine/functional/mcp/host/client/web/
+│   └─ suites/                      # 35 套（--all 含 3 个 slow）：static/engine/functional/mcp/host/client/web/
 │                                   # guidance/unattended/first_install/... + slow
 ├─ tools/                           # 开发辅助（DOI 下载、引用、图、样张、品牌图）
 └─ docs/                            # INSTALL / CODEX / DESIGN / OUTPUT-FORMAT / ...
@@ -130,7 +130,7 @@ install.cmd / npx dsh-kb-rag-install / 懒人提示词
    ├─ 定位 Python：KB_PYTHON → PATH → DSH 自带 runtime
    ├─ 建 venv：<DSH_HOME>\kb-rag\venv（旧 %LOCALAPPDATA%\kb-rag\python 可复用）
    ├─ pip 装依赖（失败换镜像）→ 写 <DSH_HOME>\kb-rag\python.txt
-   ├─ 插件安装：0.3.x 桌面 → 设置 → 插件 → 添加插件；0.2.x CLI → dsh plugin --profile desktop add dsh-kb-rag@1.7.1
+   ├─ 插件安装：0.3.x 桌面 → 设置 → 插件 → 添加插件；0.2.x CLI → dsh plugin --profile desktop add dsh-kb-rag@1.7.2
    └─ 预下载模型（embed + rerank）→ 校验 ready
           │
           ├─ MUST（模型）：不许跳；直连→镜像→直连；失败 exit 1
@@ -208,6 +208,8 @@ kb_engine.py
 
 ## 5. 数据模型
 
+**共享数据根（1.7.2 起）**：DSH / MCP / CLI 默认读同一份 `%LOCALAPPDATA%\kb-rag\config.json`（POSIX `${XDG_CONFIG_HOME:-~/.config}/kb-rag/config.json`；`KB_RAG_CONFIG` 可覆盖），库根为 `<data_root>/kb`，模型缓存为 `<data_root>/models/huggingface/hub`。解析优先级：单次 `kb_root` > `KB_RAG_ROOT` > config.kb_root > `<data_root>/kb`；旧工作区 `.kb` 与 `~/.kb-rag` 不自动扫描。引擎命令 `root show|init|ensure|set` 管理指针；`connect()` 默认带 30 s SQLite busy timeout（`KB_SQLITE_TIMEOUT`）。
+
 ```text
 docs (1) ──< chunks (1) ── vecs (1:1)
   │
@@ -226,7 +228,7 @@ meta(key, value)                  # schema_version / parser rev / embed dim / st
 | `cache` | key, payload | 可选磁盘查询缓存 |
 | `meta` | key, value | 版本/模型维度/工作区默认值 |
 
-**文件侧车**：`.kb/figures/`（裁出的图）、`.kb/answers/`（HTML 答案页）、`.kb-jobs/`（异步任务）、`.kb-rag/state.json`（会话默认值）、`downloads/manifest.json`（PDF 落盘索引）。
+**文件侧车**：`<kb_root>/figures/`（裁出的图，含 `<doc_id>/.state.json` 抽图续抽状态）、`<kb_root>/downloads/`（PDF 落盘与 manifest，1.7.2 起默认）、`<库根>/../.kb-rag/state.json`（会话默认值）、`<kb_root>/.kb-jobs/`（异步任务）；`answers/` 仍由 `KB_ANSWER_DIR`（默认 `~/.kb-rag/answers`）管理。
 
 **可选本地调用日志**（`KB_CALL_LOG=1`）：位于用户级目录，不在库内、不写 SQLite；记录顶层引擎命令的时间/来源/命令/状态/耗时，按工作区与库根匿名分组，单文件 64 KiB、保留 1 个 `.1.csv`。见 [TECHNICAL.md](TECHNICAL.md) §9.7。
 
@@ -278,7 +280,7 @@ plugin/host.js 的镜像块（逐字一致，s_static / --check 看守）
 
 ```text
 tests/run.py
-  ├─ 28 suite / 1080 断言（fast 约 130 s）
+  ├─ 35 suite / 1254 断言（fast 约 180 s；--all 38 suite / 1264 断言）
   ├─ static：py_compile / node --check / 双引擎同哈希 / 五处版本位 / 隐私路径
   ├─ guards：跑前跑后 worktree 快照（tracked + 未忽略未跟踪）、真实库指纹
   ├─ engine/functional/search/models/...：真引擎、临时库

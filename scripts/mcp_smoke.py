@@ -30,7 +30,7 @@
 退出码：0 = 冒烟通过；1 = 冒烟失败（JSON 里 error 说明原因）；2 = 参数/路径问题。
 
 输出示例：
-    {"ok": true, "serverInfo": {"name": "kb-rag", "version": "1.7.1"}, "toolCount": 14,
+    {"ok": true, "serverInfo": {"name": "kb-rag", "version": "1.7.2"}, "toolCount": 14,
      "tools": ["kb_ingest", ...], "expect": 0, "structuralCount": 14, "structuralExpected": 14,
      "quarantined": [{"name": "kb_zotero", "reason": "zotero 不可用 —— 本机未找到 zotero.sqlite；…"}],
      "required": ["kb_search", ...], "requiredMissing": [], "elapsedMs": 2600, "error": null,

@@ -17,7 +17,7 @@ python tests/run.py --json out.json
 **想把功能验收交给框架时，跑这三条就够**：`--only functional`（入库/后台/维护闭环）、
 `--only mcp`（MCP 交付面）、`--all --only fetch`（下载）。三者都能反复跑，写操作全在沙箱临时库。
 
-**耗时（本机实测）**：快测 **~177 s / 33 suite / 1174 断言** ｜ `--all` 冷跑 ~130 s、热跑 ~60 s。
+**耗时（本机实测，2026-12-24/25）**：快测 **~177 s / 35 suite / 1254 断言** ｜ `--all --workers 1` **38 suite / 1264 断言**（合计 ~551 s）。
 （最初是单进程串行、两个 slow 套件各解析一遍全库 = 498 s；见下面的"为什么这么快"。）
 
 ## 为什么这么快
@@ -73,7 +73,9 @@ python tests/run.py --json out.json
 | `engine_audit` | 无 | 引擎审计回归：模型镜像/分母/onnx 跳过/进度帧；fetch 浏览器兜底；figures A1–A7；引用块缓存/截断/速率高亮（83 断言） |
 | `python_resolve` | node | 两半 Python 解析：`KB_PYTHON`→`python.txt`→venv→which→裸名；沙箱拒读降级；首装补写即时生效（which 不缓存）；缺依赖信封（50 断言） |
 | `progress_job` | node | 入库进度桥：同步/异步/失败终态、`progress_job` 收尾、live 进度文件清理（28 断言） |
-| `setup_job` | node | 首次准备任务：下载中/失败/原因与镜像指引、`/kb setup` 独立子进程、静态/动态两半（30 断言） |
+| `setup_job` | node | 首次准备任务：下载/修复/原因与镜像指引、模型修复后自动跑 `verify_install.py` 验收、`/kb setup` 独立子进程；假 subprocess 覆盖 `root ensure/show`（66 断言） |
+| `junk` | 无（可选 PyMuPDF） | 入库垃圾闸门：小体积 PDF 先解析再判定（850 B 有效正文 → added；小空白/无法打开 → 空壳 rejected；60 KB 扫描件 → error）、错误页拦截、force 清旧行、阈值可调/可关闭（25 断言） |
+| `prebuilt_bundle` | 无 | Windows 加速安装版：71 随包 wheel + 8 在线 wheel、已装跳过、清华镜像→官方回退、自定义源、进度/失败脱敏、缓存续装、通知/安装器/宿主/文档口径（27 断言） |
 | `first_install` | 无 | 仅 DSH 首装：models 失败信封、安装器静态契约（13 工具 / venv / python.txt / 3 s 探针 / roles）、npm 发行面（files / 生成物一致）（46 断言） |
 | `unattended` | 无 | 无人值守：批量预算 `budget_s`（ingest/zotero/fetch/figures）超预算记 deferred/skipped；单条异常保留原因；**模型路径不受预算影响**；guidance 三条规则；4 工具 schema 声明并透传 `budget_s`（两半）（68 断言） |
 | `web` | 无（stub HTTP） | 关键词网络检索：Crossref / OpenAlex / arXiv 解析、DOI/标题去重、部分源失败、全部失败、离线、`search_urls`、limit/year_min/OA、缓存（100 断言） |

@@ -18,11 +18,20 @@
 #                                        #   下载约 4.3 MB / 装完约 11.7 MB）。默认**不装** ——
 #                                        #   只做检索/问答的人不需要。旧别名 -WithDocx 等价。
 #                                        #   装不上只警告，不会让检索侧安装失败。
+#   ... -DataRoot "D:\kb-rag-data"       # 【可选】统一数据根：库（<data_root>\kb）与两个模型
+#                                        #   （<data_root>\models\huggingface\hub）都放这里。
+#                                        #   只在尚未配置时生效；已有配置一律复用、不静默覆盖
+#                                        #   （要改请跑：python kb_engine.py root set '{...}'）。
+#                                        #   交互安装且没给 -DataRoot 时会询问一次（回车接受推荐）；
+#                                        #   -Yes / -Unattended / -FromDsh / -DryRun 不提问，用推荐默认
+#                                        #   （-DryRun 不写配置）。
 #   ... -Yes                             # 只表示"不提问"（不含失败继续；要无人值守请用 -Unattended）
 #
 # 环境变量：KB_PYTHON（指定基础解释器）、KB_RAG_VENV（指定 venv 目录）、HF_ENDPOINT（模型镜像）、
 #           KB_HF_MIRROR_FIRST=1（模型直接走镜像）、PIP_INDEX_URL（pip 镜像）、
-#           KB_EMBED_MODEL / KB_RERANK_MODEL、DSH_HOME、KB_INSTALL_TIMEOUT（覆盖单步超时秒数）。
+#           KB_EMBED_MODEL / KB_RERANK_MODEL、DSH_HOME、KB_INSTALL_TIMEOUT（覆盖单步超时秒数）、
+#           HF_HUB_CACHE / HUGGINGFACE_HUB_CACHE / HF_HOME（显式设置时优先，安装器不覆盖）、
+#           KB_RAG_CONFIG（覆盖共享配置文件 config.json 的路径，测试/便携用）。
 #
 # 记录面（reports/round-1.9-contract.md §8.2）：
 #   <DSH_HOME>\kb-rag\logs\install-<yyyyMMdd-HHmmss>.log    全文 tee（含 pip / 冒烟 / 插件输出）
@@ -42,13 +51,16 @@ param(
   [switch]$SkipPip,
   [switch]$SkipNode,
   [switch]$SkipDsh,
+  [switch]$FromDsh,
+  [string]$OfflineDir = "",
   [switch]$Yes,
   [switch]$Unattended,
   [switch]$ForceSkills,
   [switch]$Venv,
   [switch]$NoVenv,
   [string]$VenvDir = "",
-  [string]$Requirements = ""
+  [string]$Requirements = "",
+  [string]$DataRoot = ""
 )
 
 $ErrorActionPreference = "Continue"
@@ -80,6 +92,27 @@ $DshHome = Get-KbragDshHome
 if ($WithDocx) { $WithPaper = $true }
 $KbHome = Join-Path $DshHome "kb-rag"
 $LogDir = Join-Path $KbHome "logs"
+# 加速安装版（兼容旧称“离线包”）自带 offline/。面板安装也可复用 DSH_HOME 下预先放置的 offline/。
+if (-not $OfflineDir) {
+  foreach ($dir in @((Join-Path $RepoDir "offline"), (Join-Path $KbHome "offline"))) {
+    if (Test-Path -LiteralPath (Join-Path $dir "wheelhouse") -PathType Container) { $OfflineDir = $dir; break }
+  }
+}
+if ($OfflineDir) {
+  if (-not $VenvDir) { $VenvDir = Join-Path $KbHome "venv-offline-py312" }
+  $env:HF_HUB_OFFLINE = "1"
+  $env:TRANSFORMERS_OFFLINE = "1"
+  $env:KB_HF_PROBE = "0"
+  $SkipNode = $true
+  $SkipDsh = $true
+  # 加速安装版自带两个模型（offline_setup.py 无条件复制并校验），不存在"跳过模型"的物理路径。
+  # -NoModels 若继续生效会出现「模型已装好，却报已跳过、不验收、状态停在 pending」的矛盾，
+  # 因此 -OfflineDir 模式忽略 -NoModels，强制走后续的缓存检查 + 真实 PDF 离线验收。
+  if ($NoModels) {
+    Write-Host "[!!] -NoModels 与加速安装版模式冲突：包内已包含两个模型，已忽略 -NoModels（强制验收；模型是 MUST 档）" -ForegroundColor Yellow
+    $NoModels = $false
+  }
+}
 $ExpectTools = 15          # DSH 会话集：12 个基础工具 + kb_queue / kb_scope / kb_library（实际以 /kb status 为准）
 $DefaultRequirements = Join-Path $RepoDir "requirements.txt"
 if (-not $Requirements -and (Test-Path -LiteralPath $DefaultRequirements)) { $Requirements = $DefaultRequirements }
@@ -87,8 +120,9 @@ if (-not $Mirror -and $env:PIP_INDEX_URL) { $Mirror = $env:PIP_INDEX_URL }
 
 # -Yes 只表示"不提问"；-Unattended 才是"无人值守"（= 不提问 + 失败继续 + 写总结 + 模型必须就绪）。
 # 两个开关故意分开：CI 里可能只想免交互、仍希望出错就停。
+# 面板已加载本插件，无需再安装插件或修改用户的技能目录。
+if ($FromDsh) { $Unattended = $true; $SkipDsh = $true; $SkipNode = $true }
 $NoPrompt = ([bool]$Yes -or [bool]$Unattended)
-$EnsureModels = ([bool]$Models -or [bool]$Unattended)
 if ($Unattended -and $NoModels) {
   Write-Host "[!!] -NoModels 与 -Unattended 冲突：无人值守要求模型就绪，已忽略 -NoModels（模型是 MUST 档，不许跳过）" -ForegroundColor Yellow
 }
@@ -99,10 +133,37 @@ function Write-Warn2($msg) { Out-Kbrag ("[!!] " + $msg) "Yellow" }
 function Write-Fail($msg)  { Out-Kbrag ("[XX] " + $msg) "Red" }
 function Write-Info($msg)  { Out-Kbrag ("     " + $msg) "Gray" }
 
+# 独立安装和面板安装共用一个环境。进程退出即释放文件锁，中断后可以直接重试。
+function Write-SetupState([string]$status) {
+  $ErrorActionPreference = "Stop"
+  $state = @{ status = $status; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+  $file = Join-Path $KbHome "setup-state.json"
+  $tmp = "$file.$PID.tmp"
+  [IO.File]::WriteAllText($tmp, ($state | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+  if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp, $file, "$file.bak") }
+  else { [IO.File]::Move($tmp, $file) }
+}
+
+if (-not $DryRun) {
+  try {
+    [void][IO.Directory]::CreateDirectory($KbHome)
+    $setupLock = [IO.File]::Open((Join-Path $KbHome "install.lock"), "OpenOrCreate", "ReadWrite", "None")
+  } catch {
+    Write-Fail "无法锁定安装目录，请检查写入权限或等待另一个安装任务结束。"
+    exit 1
+  }
+}
+
+try {
+if (-not $DryRun) { Write-SetupState "pending" }
 # 开账本：日志 + 步骤记录。$DryRun 时 Start-KbragRun 不建目录、不建文件（零写入）。
 $run = Start-KbragRun -LogDir $LogDir -Label "install" -Unattended:$Unattended -DryRun:$DryRun
 
 Out-Kbrag "  dsh-kb-rag - one-click installer (local literature knowledge-base RAG)" "White"
+if (-not $NoModels -or $Unattended) {
+  Write-Info "首次安装包含 Python 依赖、向量模型和重排模型（模型共约 1.2 GB），最后用临时 PDF 验收。"
+  Write-Info "安装期间请保持 DSH 打开，等验收成功后再入库。中断后可重新运行，复用已下载的缓存。"
+}
 if ($DryRun) { Write-Warn2 "dry-run: 只打印将执行的动作，不建 venv、不装依赖、不写文件（连日志/总结都不写）" }
 if ($Unattended) {
   Write-Info "无人值守：不提问；CORE（依赖 / 插件）失败重试一次，仍失败最终 exit 1；MUST（模型）绝不许跳；可选步骤失败或超时 → [!!] 跳过并记录"
@@ -152,15 +213,16 @@ Write-Step "1/6 定位 Python（KB_PYTHON → PATH → DSH 桌面运行时 → �
 # 探测只跑 `python -c "print(ver)"`（纯读，不写文件），所以 dry-run 也照常解析：
 # 不解析就不知道"这台机器有没有能用的 python"，计划也就没法判断可行性。
 $swStep = [System.Diagnostics.Stopwatch]::StartNew()
-$basePython = Resolve-KbragBasePython
+$basePython = Resolve-KbragBasePython -Offline312:([bool]$OfflineDir)
 $swStep.Stop()
 $msPy = [int]$swStep.ElapsedMilliseconds
 $pyExe = $null
 if (-not $basePython) {
-  Write-Fail "未找到 Python >= 3.9（试过 KB_PYTHON / PATH 的 py -3、python、python3 / DSH 桌面运行时 / 常见安装目录）"
+  $why = if ($OfflineDir) { "加速安装版需要 Windows x64 版 Python 3.12。其他版本请使用在线安装。" } else { "未找到 Python >= 3.9（已检查 PATH、DSH 运行时和常见安装目录）" }
+  Write-Fail $why
   Write-Info "装一个再重跑：winget install -e --id Python.Python.3.12"
   Write-Info "只有 DSH 的机器：确认 DSH 桌面已安装（运行时 python 在 <安装目录>\resources\runtime\primary-runtime\dependencies\python\python.exe）"
-  if (-not (Resolve-KbragFailure -Name "定位 Python" -Tier "core" -Reason "未找到 Python >= 3.9" -Ms $msPy)) {
+  if (-not (Resolve-KbragFailure -Name "定位 Python" -Tier "core" -Reason $why -Ms $msPy)) {
     [void](Stop-KbragRun -ExitCode 1)
     exit 1
   }
@@ -170,6 +232,119 @@ if (-not $basePython) {
   Write-Ok ("Python " + $basePython.Version + "  " + $basePython.Exe + "  （来源：" + $basePython.Source + "）")
   foreach ($dshPy in (Get-KbragDshPythonCandidates)) { Write-Info ("DSH 运行时候选：" + $dshPy) }
   [void](Complete-KbragStep -Name "定位 Python" -Tier "core" -Detail ("Python " + $basePython.Version + " · " + $basePython.Source) -Ms $msPy)
+}
+
+# ---------------------------------------------------------------- 1.5/6 统一数据根
+
+Write-Step "1.5/6 数据根配置（kb_root 与模型缓存共用一个数据根）"
+$rootState = $null
+if (-not $pyExe) {
+  [void](Skip-KbragStep -Name "数据根配置" -Tier "core" -Reason "没有可用解释器（上一步失败）")
+} else {
+  $swRoot = [System.Diagnostics.Stopwatch]::StartNew()
+  # 第一次 root show 必须在设置 HF_HUB_CACHE 之前调用，否则来源会被误报成 env:HF_HUB_CACHE。
+  $showRes = Invoke-KbragRootCommand -PythonExe $pyExe -Engine $Engine -Action "show"
+  if (-not $showRes.Ok -or -not $showRes.Json) {
+    $swRoot.Stop()
+    $why = "读取数据根配置失败：" + $showRes.Error
+    Write-Fail $why
+    if (-not (Resolve-KbragFailure -Name "数据根配置" -Tier "core" -Reason (Get-KbragShort $why 300) -Ms $swRoot.ElapsedMilliseconds)) {
+      [void](Stop-KbragRun -ExitCode 1)
+      exit 1
+    }
+  } else {
+    $rootState = $showRes.Json
+    if ($rootState.warnings -and @($rootState.warnings).Count -gt 0) {
+      foreach ($w in @($rootState.warnings)) { Write-Warn2 ("数据根配置提示：" + $w) }
+    }
+    $configExists = ($rootState.config_exists -eq $true)
+    if ($configExists) {
+      # 已有配置：一律复用，不重复询问、不静默覆盖。
+      $activeData = [string]$rootState.data_root
+      Write-Ok ("复用已有数据根配置：" + $activeData + "（" + $rootState.config_path + "）")
+      if ($DataRoot) {
+        $want = $DataRoot.TrimEnd([char[]]@('\', '/'))
+        $have = $activeData.TrimEnd([char[]]@('\', '/'))
+        if ($want -ne $have) {
+          Write-Warn2 ("-DataRoot 指定了 " + $DataRoot + "，但已有配置是 " + $activeData + "：复用已有配置、不静默覆盖。要改请运行：python kb_engine.py root set '{`"data_root`":`"...`"}'")
+        }
+      }
+      [void](Complete-KbragStep -Name "数据根配置" -Tier "core" -Detail ("复用 " + $activeData) -Ms $swRoot.ElapsedMilliseconds)
+    } elseif ($DryRun) {
+      $planRoot = [string]$rootState.recommended_data_root
+      if ($DataRoot) { $planRoot = $DataRoot }
+      Write-Info ("dry-run：数据根将初始化为 " + $planRoot + "（未写配置；config=" + $rootState.config_path + "）")
+      [void](Skip-KbragStep -Name "数据根配置" -Tier "core" -Reason ("dry-run：未写配置（计划 " + $planRoot + "）"))
+    } else {
+      $ciEnv = ($env:CI -and $env:CI -ne "0") -or $env:GITHUB_ACTIONS -or $env:TF_BUILD -or $env:BUILDKITE -or $env:GITLAB_CI -or $env:APPVEYOR -or $env:JENKINS_URL
+      $inputRedirected = $false
+      try { $inputRedirected = [Console]::IsInputRedirected } catch { $inputRedirected = $false }
+      $target = ""
+      $how = ""
+      if ($DataRoot) {
+        $target = $DataRoot
+        $how = "-DataRoot"
+      } elseif (-not $NoPrompt -and -not $ciEnv -and -not $inputRedirected) {
+        Write-Info ("推荐数据根：" + $rootState.recommended_data_root)
+        Write-Info ("kb_root 将是 " + $rootState.recommended_data_root + "\kb；模型缓存将是 " + $rootState.recommended_data_root + "\models\huggingface\hub")
+        Write-Info "直接回车接受推荐值，或输入一个绝对路径（以后可用 root set 修改）。"
+        $ans = Read-Host "  数据根路径"
+        if ($ans -and $ans.Trim()) { $target = $ans.Trim() } else { $target = [string]$rootState.recommended_data_root }
+        $how = "交互选择"
+      } else {
+        $target = [string]$rootState.recommended_data_root
+        $how = "推荐默认（非交互）"
+      }
+      try { $target = [System.IO.Path]::GetFullPath($target) } catch { }
+      Write-Info ("初始化数据根：" + $target + "（" + $how + "）")
+      $initRes = Invoke-KbragRootCommand -PythonExe $pyExe -Engine $Engine -Action "init" -DataRoot $target
+      if (-not $initRes.Ok -or -not $initRes.Json) {
+        $why = "初始化数据根配置失败：" + $initRes.Error
+        Write-Fail $why
+        if (-not (Resolve-KbragFailure -Name "数据根配置" -Tier "core" -Reason (Get-KbragShort $why 300) -Ms $swRoot.ElapsedMilliseconds)) {
+          [void](Stop-KbragRun -ExitCode 1)
+          exit 1
+        }
+      } else {
+        if ($initRes.Json.created -eq $false) {
+          Write-Warn2 ("写入时发现已有配置（未修改）：" + [string]$initRes.Json.data_root + "；复用已有配置")
+        } else {
+          Write-Ok ("已写入数据根配置：" + [string]$initRes.Json.data_root + "（" + [string]$initRes.Json.config_path + "）")
+        }
+        $again = Invoke-KbragRootCommand -PythonExe $pyExe -Engine $Engine -Action "show"
+        if ($again.Ok -and $again.Json) {
+          $rootState = $again.Json
+        } else {
+          Write-Warn2 ("初始化后重新读取数据根状态失败：" + $again.Error)
+          $rootState = $initRes.Json
+        }
+        [void](Complete-KbragStep -Name "数据根配置" -Tier "core" -Detail ("初始化 " + [string]$rootState.data_root) -Ms $swRoot.ElapsedMilliseconds)
+      }
+    }
+    $swRoot.Stop()
+  }
+  if ($rootState -and $rootState.data_root) {
+    $KbragDataRoot = [string]$rootState.data_root
+    $KbragKbRoot = [string]$rootState.kb_root
+    $KbragHfCache = [string]$rootState.hf_hub_cache
+    $hfExplicit = [bool]($env:HF_HUB_CACHE -or $env:HUGGINGFACE_HUB_CACHE -or $env:HF_HOME)
+    # 只在三个环境变量都没显式设置时注入 HF_HUB_CACHE：让模型下载 / 离线安装 / 冒烟 /
+    # 验收（verify_install.py）与 Get-KbragModelCacheState 读同一个缓存根。
+    if (-not $hfExplicit -and $KbragHfCache) { $env:HF_HUB_CACHE = $KbragHfCache }
+    Write-Info ("数据根：" + $KbragDataRoot)
+    Write-Info ("kb_root：" + $KbragKbRoot + "（来源：" + [string]$rootState.kb_root_source + "）")
+    if ($hfExplicit) {
+      Write-Info ("模型缓存：" + $KbragHfCache + "（来源：" + [string]$rootState.hf_hub_cache_source + "；沿用显式环境变量，不覆盖）")
+    } elseif (-not $DryRun) {
+      Write-Info ("模型缓存：" + $KbragHfCache + "（来源：" + [string]$rootState.hf_hub_cache_source + "；已为本安装进程设置 HF_HUB_CACHE，子进程同步生效）")
+    } else {
+      Write-Info ("模型缓存：" + $KbragHfCache + "（来源：" + [string]$rootState.hf_hub_cache_source + "）")
+    }
+    # 记账：写进 install-summary.json 的 notes（路径可追溯，不含任何密钥）。
+    if (Get-KbragRun) {
+      [void](Get-KbragRun).Notes.Add("数据根：" + $KbragDataRoot + " · kb_root：" + $KbragKbRoot + "（" + [string]$rootState.kb_root_source + "） · 模型缓存：" + $KbragHfCache + "（" + [string]$rootState.hf_hub_cache_source + "）")
+    }
+  }
 }
 
 # ---------------------------------------------------------------- 2/6 venv + 依赖
@@ -229,26 +404,23 @@ if (-not $basePython) {
     }
   }
 
-  if ($venvFailed) {
-    [void](Skip-KbragStep -Name "写 python.txt" -Tier "core" -Reason "venv 没建起来：不写指向它的 python.txt")
-  } elseif ($DryRun) {
-    [void](Skip-KbragStep -Name "写 python.txt" -Tier "core" -Reason ("dry-run：未写（会写 " + (Get-KbragPythonTxtPath) + "）"))
-  } else {
-    # 解释器写进 python.txt：插件侧按 KB_PYTHON → python.txt → venv 解析，两边同一个 python。
-    try {
-      $txt = Write-KbragPythonTxt $pyExe
-      Write-Ok ("已写 " + $txt + $(if ($NoVenv) { "（指向基础解释器）" } else { "" }))
-      [void](Complete-KbragStep -Name "写 python.txt" -Tier "core" -Detail $txt)
-    } catch {
-      Write-Fail ("写 python.txt 失败：" + $_.Exception.Message)
-      if (-not (Resolve-KbragFailure -Name "写 python.txt" -Tier "core" -Reason $_.Exception.Message)) {
+  if ($OfflineDir) {
+    if ($Mirror) { $env:KB_PYMUPDF_INDEX_URL = $Mirror }
+    Write-Info "使用 Windows x64 / Python 3.12 加速安装版（或完整离线包）：本地安装 71 个随包 wheel 与两个模型；PyMuPDF 系 8 个 wheel 优先清华镜像、失败回退官方 PyPI（可用 KB_PYMUPDF_WHEEL_DIR 提供本地 wheel）。"
+    if ($DryRun) {
+      [void](Skip-KbragStep -Name "加速安装版依赖安装" -Tier "core" -Reason "dry-run")
+    } elseif (-not $venvFailed -and $pyExe) {
+      & $pyExe -B (Join-Path $ScriptDir "lib\offline_setup.py") $OfflineDir 2>&1 | ForEach-Object { Out-Kbrag ("    " + $_) "DarkGray" }
+      if ($LASTEXITCODE -ne 0) {
+        $why = "加速安装版依赖安装失败，请检查 Python 3.12 x64、包校验、PyMuPDF 联网安装/镜像回退（或 KB_PYMUPDF_WHEEL_DIR）及模型缓存。"
+        Write-Fail $why
+        [void](Register-KbragFailure -Name "加速安装版依赖安装" -Tier "core" -Reason $why)
         [void](Stop-KbragRun -ExitCode 1)
         exit 1
       }
+      [void](Complete-KbragStep -Name "加速安装版依赖安装" -Tier "core" -Detail "Windows x64 / CPython 3.12 / PyMuPDF 系 8 wheel：清华镜像→官方 PyPI 或本地 wheel 目录")
     }
-  }
-
-  if ($SkipPip) {
+  } elseif ($SkipPip) {
     Write-Warn2 "-SkipPip：跳过依赖安装（依赖没装时检索会失败）"
     [void](Skip-KbragStep -Name "Python 依赖" -Tier "core" -Reason "按 -SkipPip 跳过（用户显式要求；检索会失败）")
   } else {
@@ -280,8 +452,8 @@ if (-not $basePython) {
         }
       }
       if ($deps.Ok) {
-        Write-Ok ("依赖齐全（" + $pyExe + "）：fitz / numpy / faiss / sentence_transformers / mcp")
-        [void](Complete-KbragStep -Name "Python 依赖" -Tier "core" -Detail "fitz / numpy / faiss / sentence_transformers / mcp 全部可导入" -Ms $msDeps)
+        Write-Ok ("依赖齐全（" + $pyExe + "）：fitz / numpy / faiss / sentence_transformers / torch / PIL / mcp")
+        [void](Complete-KbragStep -Name "Python 依赖" -Tier "core" -Detail "fitz / numpy / faiss / sentence_transformers / torch / PIL / mcp 全部可导入" -Ms $msDeps)
       } else {
         $why = "依赖复检未通过"
         if ($deps.Missing.Count -gt 0) {
@@ -328,7 +500,12 @@ if ($DryRun) {
 } elseif (-not $pyExe) {
   [void](Skip-KbragStep -Name "引擎冒烟" -Tier "optional" -Reason "没有可用解释器")
 } else {
-  $smokeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("kbrag-smoke-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+  # Prefer the user's kb-rag directory over system TEMP: restricted Windows
+  # sessions may deny mkdir under %TEMP%, which made this optional smoke fail.
+  $smokeBase = Join-Path $KbHome "tmp"
+  try { [void][IO.Directory]::CreateDirectory($smokeBase) } catch { }
+  if (-not (Test-Path -LiteralPath $smokeBase)) { $smokeBase = [System.IO.Path]::GetTempPath() }
+  $smokeDir = Join-Path $smokeBase ("kbrag-smoke-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
   $req = '{"kb_root":"' + ($smokeDir -replace '\\', '/') + '"}'
   $smokeTimeout = Get-KbragTimeout "engine-smoke"
   $r = Invoke-KbragNative -Exe $pyExe -Arguments @($Engine, "stats") -StdInText $req `
@@ -480,7 +657,7 @@ if ($profileBlocked) {
   # `plugin --profile desktop ...` 会直接报 "managed exclusively by the Electron application"。
   # 0.3.x 桌面也不再随包提供 resources\runtime\cli\bin\dsh.cmd。插件必须走面板安装。
   Write-Warn2 "DSH 桌面插件需在应用内安装（desktop profile 不允许外部 CLI 修改）"
-Write-Info "请打开 DSH：设置 → 插件 → 添加插件 → 输入 dsh-kb-rag@1.7.1（或项目地址 https://github.com/Breeze136/dsh-kb-rag）→ 安装 → 完全退出并重开 DSH。"
+  Write-Info "请等安装器验收完成，再到设置 → 插件中安装并启用对应版本的 dsh-kb-rag，随后重启 DSH。"
   [void](Skip-KbragStep -Name "DSH 插件安装" -Tier "core" -Reason "desktop profile 由 DSH 桌面独占管理，需在 设置 → 插件 → 添加插件 中安装")
 } elseif (-not $dshCli) {
   Write-Warn2 "跳过插件安装（无 dsh CLI）"
@@ -527,7 +704,9 @@ Write-Step "5.5/6 安装会话级技能（<DSH_HOME>\skills）"
 $skillSrc = Join-Path $RepoDir "skills"
 if (-not (Test-Path $skillSrc)) { $skillSrc = Join-Path $RepoDir "docs\skills" }   # 仓库态（未打包）
 $skillDst = Join-Path $DshHome "skills"
-if (-not (Test-Path $skillSrc)) {
+if ($FromDsh) {
+  [void](Skip-KbragStep -Name "会话级技能" -Tier "optional" -Reason "由已加载的插件提供")
+} elseif (-not (Test-Path $skillSrc)) {
   $skillWhy = "包内缺 skills/ 目录（" + $skillSrc + "）—— 跳过技能安装；用最新版重装可修复"
   Write-Warn2 $skillWhy
   [void](Skip-KbragStep -Name "会话级技能" -Tier "optional" -Reason $skillWhy)
@@ -630,8 +809,11 @@ if (-not (Test-Path $skillSrc)) {
 # ---------------------------------------------------------------- 6/6 模型（MUST，绝不许跳）
 
 Write-Step "6/6 嵌入 / 精排模型"
-$ModelsCache = Get-KbragModelCacheState
-if ($ModelsCache.Ready) {
+$ModelsCache = Get-KbragModelCacheState -PythonExe $pyExe -Engine $Engine
+if ((Get-KbragRun).Failed | Where-Object { $_.tier -eq "core" }) {
+  Set-KbragModelsState -Ready $false -Source "blocked"
+  [void](Skip-KbragStep -Name "模型准备" -Tier "must" -Reason "先修复核心安装步骤后重试")
+} elseif ($ModelsCache.Ready) {
   Write-Ok ("模型已在本机缓存（" + $ModelsCache.Root + "），无需下载")
   Set-KbragModelsState -Ready $true -Source "cache"
   [void](Complete-KbragStep -Name "模型准备" -Tier "must" -Detail ("已缓存：" + $ModelsCache.Root))
@@ -640,13 +822,13 @@ if ($ModelsCache.Ready) {
   Set-KbragModelsState -Ready $false -Source "dry-run"
   [void](Skip-KbragStep -Name "模型准备" -Tier "must" -Reason "dry-run：未执行下载（dry-run 的 models_ready 不计入退出码）")
 } elseif ($NoModels -and -not $Unattended) {
-  Write-Warn2 "-NoModels：跳过预下载（首次检索时自动下载约 1.2GB：embed 95MB + rerank 1.1GB）"
+  Write-Warn2 "-NoModels：跳过预下载，首次入库前请运行 /kb setup 完成安装"
   Set-KbragModelsState -Ready $false -Source "no-models"
   [void](Skip-KbragStep -Name "模型准备" -Tier "must" -Reason "按 -NoModels 跳过（仅交互模式允许；无人值守不允许）")
-} elseif (-not $EnsureModels) {
-  Write-Warn2 "模型未全部缓存（embed 95MB + rerank 1.1GB）。加 -Models 现在下载；-Unattended 会自动下载"
-  Set-KbragModelsState -Ready $false -Source "not-requested"
-  [void](Skip-KbragStep -Name "模型准备" -Tier "must" -Reason "未加 -Models：首次检索时自动下载")
+} elseif ($OfflineDir) {
+  $why = "加速安装版模型缓存不完整。请检查 HF_HUB_CACHE 及 offline/models。"
+  Write-Fail $why
+  [void](Register-KbragFailure -Name "模型准备" -Tier "must" -Reason $why)
 } elseif (-not $pyExe) {
   $why = "没有可用解释器，无法下载模型"
   Set-KbragModelsState -Ready $false -Source "download" -Error $why
@@ -655,7 +837,7 @@ if ($ModelsCache.Ready) {
     exit 1
   }
 } else {
-  $dl = Install-KbragModelsEnsure -PythonExe $pyExe -Engine $Engine -KbRoot (Join-Path $env:USERPROFILE ".kb-rag") -LogDir $LogDir
+  $dl = Install-KbragModelsEnsure -PythonExe $pyExe -Engine $Engine -KbRoot (Join-Path $KbHome "setup-kb") -LogDir $LogDir
   if ($dl.Ok) {
     Set-KbragModelsState -Ready $true -Attempts $dl.Attempts -Roles $dl.Roles -Source "download" -Error ""
     Write-Ok "模型已就绪（embed bge-small-zh-v1.5 · rerank bge-reranker-base）"
@@ -673,36 +855,73 @@ if ($ModelsCache.Ready) {
   }
 }
 
-# ---------------------------------------------------------------- summary
+# 仅当真实的离线检索通过时才发布解释器，失败后保留上次可用的 python.txt。
+if (-not $DryRun -and (Get-KbragRunExitCode) -eq 0 -and $run.ModelsReady) {
+  Write-Step "验收 PDF 入库、向量检索和重排"
+  $check = Invoke-KbragNative -Exe $pyExe -Arguments @("-B", (Join-Path $ScriptDir "lib\verify_install.py")) -TimeoutSec 300 -MaxEchoLines 10
+  if ($check.Code -ne 0 -or $check.StdOut -notmatch 'reranking OK') {
+    $why = if ($check.TimedOut) { "离线验收超时，请检查可用内存" } else { Get-KbragShort $check.StdErr 600 }
+    Write-Fail ("离线检索验收失败：" + $why)
+    Set-KbragModelsState -Ready $false -Source "verification" -Error $why
+    [void](Register-KbragFailure -Name "离线检索验收" -Tier "core" -Reason $why)
+  } else {
+    [void](Complete-KbragStep -Name "离线检索验收" -Tier "core" -Detail "PDF / 向量 / 混合检索 / 重排" -Ms $check.Ms)
+  }
+}
 
-Out-Kbrag ""
-Out-Kbrag "──────────────────────────────────────────────"
-if ($DryRun) { Out-Kbrag "安装完成 (dry-run 演练，未做任何变更)" "Yellow" } else { Out-Kbrag "安装完成" "White" }
-Out-Kbrag @"
-下一步：
-  1. 重启 DSH，打开一个新会话 —— $ExpectTools 个 kb_* 工具自动注册
-  2. 首次检索会弹出查询范围选择（封闭库 / 库+全网 / 仅全网）
-  3. 入库：对话里说"把 <文献目录> 入库"（kb_ingest）或"同步 Zotero"（kb_zotero）
-  3.5 技能已装进 <DSH_HOME>\skills（含 00-index 路由表）—— 重启后用 /kb policy 可核对注入规则
-  4. 提问："石墨烯是怎么用化学气相沉积合成的？"（kb_rag，自动带 DOI 引用）
-
-解释器（插件读的就是它，也写在 python.txt）：$(if ($pyExe) { $pyExe } else { "<未使用：venv 没建起来，见上面失败原因>" })
-依赖日志目录：$LogDir
-
-受限网络提示：pip 加速   install.cmd -Mirror https://pypi.tuna.tsinghua.edu.cn/simple
-              模型镜像   设 KB_HF_MIRROR_FIRST=1 或 HF_ENDPOINT=https://hf-mirror.com
-"@
+if ((Get-KbragRunExitCode) -eq 0 -and $pyExe) {
+  if ($venvFailed) {
+    [void](Skip-KbragStep -Name "写 python.txt" -Tier "core" -Reason "venv 没建起来：不写指向它的 python.txt")
+  } elseif ($DryRun) {
+    [void](Skip-KbragStep -Name "写 python.txt" -Tier "core" -Reason ("dry-run：未写（会写 " + (Get-KbragPythonTxtPath) + "）"))
+  } else {
+    # 解释器写进 python.txt：插件侧按 KB_PYTHON → python.txt → venv 解析，两边同一个 python。
+    try {
+      $txt = Write-KbragPythonTxt $pyExe
+      Write-Ok ("已写 " + $txt + $(if ($NoVenv) { "（指向基础解释器）" } else { "" }))
+      [void](Complete-KbragStep -Name "写 python.txt" -Tier "core" -Detail $txt)
+    } catch {
+      Write-Fail ("写 python.txt 失败：" + $_.Exception.Message)
+      if (-not (Resolve-KbragFailure -Name "写 python.txt" -Tier "core" -Reason $_.Exception.Message)) {
+        [void](Stop-KbragRun -ExitCode 1)
+        exit 1
+      }
+    }
+  }
+}
 
 $code = Get-KbragRunExitCode
-if (-not $DryRun) {
-  if ($code -eq 0) {
-    if ($Unattended -and $run.Skipped.Count -gt 0) {
-      Out-Kbrag ("[OK] 无人值守安装完成：" + $run.Skipped.Count + " 个可选步骤已跳过（明细见 install-summary.json）") "Green"
+Out-Kbrag ""
+if ($DryRun) {
+  Write-Info "演练结束，未做任何变更"
+} elseif ($code -ne 0) {
+  Write-Fail ("安装未完成，请修复后重试。明细见 " + (Join-Path $LogDir "install-summary.json"))
+} elseif (-not $run.ModelsReady) {
+  Write-Warn2 "已跳过模型和验收。首次入库前请运行 /kb setup 完成安装。"
+} else {
+  if ($FromDsh) { Write-SetupState "verified" } else { Write-SetupState "restart" }
+  Write-Ok "安装完成，临时 PDF 入库、混合检索和重排均已通过"
+  if ($FromDsh) { Out-Kbrag "KB_RAG_SETUP_OK" } else {
+    if ($Profile -eq "desktop" -or -not $dshCli -or $SkipDsh) {
+      Write-Info "请先在 DSH 设置 → 插件中确认已安装并启用 dsh-kb-rag。"
     }
-  } else {
-    Out-Kbrag "[XX] 安装未完成（exit 1）：见上面失败的步骤与 install-summary.json" "Red"
+    Write-Info "请完全退出并重开 DSH，在新会话输入 /kb status 确认已加载 $ExpectTools 个 kb_* 工具，再入库。"
+    Write-Info "可先导入一篇带文字的 PDF，再问一个能回到原文核对的问题。"
   }
+}
+if (-not $DryRun) {
+  Write-Info ("安装日志目录：" + $LogDir)
   Write-KbragLog (Join-Path $LogDir "install.log") ("=== install.ps1 结束 · py=" + $pyExe + " · exit=" + $code)
 }
 $code = Stop-KbragRun -ExitCode $code
 exit $code
+} catch {
+  Write-Fail ("安装中断：" + $_.Exception.Message)
+  if ($run) {
+    [void](Register-KbragFailure -Name "安装中断" -Tier "core" -Reason $_.Exception.Message)
+    [void](Stop-KbragRun -ExitCode 1)
+  }
+  exit 1
+} finally {
+  if ($setupLock) { $setupLock.Dispose() }
+}

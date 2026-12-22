@@ -35,7 +35,8 @@
       "queue_add",
       "queue_status",
       "queue_run",
-      "library"
+      "library",
+      "root"
     ]
   },
   "tools": [

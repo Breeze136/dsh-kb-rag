@@ -244,4 +244,3 @@ def make_mp4(frames_dir: Path, out_mp4: Path, fps: int) -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     return proc.returncode == 0 and out_mp4.exists()
-

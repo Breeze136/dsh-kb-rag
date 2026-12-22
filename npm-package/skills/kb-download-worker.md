@@ -63,7 +63,7 @@ kb_queue({action:'run', max:5, ingest:true, budget_s:600})
 
 ## 4. 队列文件与状态
 
-`<kb_root>/download-queue.json`（默认 `~/.kb-rag/download-queue.json`）：
+`<kb_root>/download-queue.json`（1.7.2 起默认在共享库根，例如 `<data_root>/kb/download-queue.json`；先看 `/kb status` 或 `python kb_engine.py root show '{}'` 的 `kb_root`，旧的 `~/.kb-rag/download-queue.json` 不再默认）：
 
 ```json
 {"items":[{"doi":"10.1038/…","status":"done","added":"…","started":"…","finished":"…",
@@ -147,7 +147,8 @@ kb_queue({action:'run', max:5, ingest:true, budget_s:600})
 ```bash
 python - <<'PY'
 import json, os, pathlib
-p = pathlib.Path(os.path.expanduser("~/.kb-rag/download-queue.json"))  # kb_root 非默认时改 <kb_root>/download-queue.json
+root = os.environ.get("KB_RAG_ROOT") or "<实际 kb_root>"  # 从 `python kb_engine.py root show '{}'` 或共享 config.json 取
+p = pathlib.Path(root) / "download-queue.json"
 d = json.loads(p.read_text("utf-8")); n = 0
 for it in d["items"]:
     if it.get("status") == "running":

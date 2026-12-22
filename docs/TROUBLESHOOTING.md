@@ -1,7 +1,7 @@
 # Troubleshooting
 
-> **当前版本 1.7.1。** 它包含 1.7.0 的全部能力（证据层 / 插图与引用块 / 实时进度 / 安装整理）以及 1.7.1 的补丁；内部叫过的 1.7.0 / 1.8.0 / 1.8.1 / 1.9.0 从未分别发布。所以下文凡是「装这个版本」
-> 现在都指 **1.7.1**；明确写着年代的段落保留原样（它们描述的是当时的现象）。
+> **当前版本 1.7.2。** 它包含 1.7.0 的全部能力（证据层 / 插图与引用块 / 实时进度 / 安装整理）以及 1.7.1 的补丁；内部叫过的 1.7.0 / 1.8.0 / 1.8.1 / 1.9.0 从未分别发布。所以下文凡是「装这个版本」
+> 现在都指 **1.7.2**；明确写着年代的段落保留原样（它们描述的是当时的现象）。
 > 完整安装与自举流程见 [INSTALL.md](INSTALL.md)。
 
 Start with the installed version. Most reports come from an old profile entry, not from the
@@ -16,7 +16,7 @@ DSH desktop, Windows PowerShell:
   ConvertFrom-Json).version
 ```
 
-It should print `1.7.1`. If the path is missing, the plugin is not installed in that profile.
+It should print `1.7.2`. If the path is missing, the plugin is not installed in that profile.
 On macOS or Linux, replace `$env:USERPROFILE` with `$HOME`.
 
 Also check that a new conversation exposes the tools. They are injected when a session is
@@ -26,7 +26,7 @@ created, so an old conversation will never show them.
 
 The panel checks the **installed** manifest. An existing 1.6.7 has the old peer range
 `@deepseek-ai/dsh-tools ^0.1.0-rc.6`, so the check fails before any newer release is
-installed. The error keeps quoting the installed version even though the card shows 1.7.1.
+installed. The error keeps quoting the installed version even though the card shows 1.7.2.
 The same mechanism bites an in-place upgrade from any older build: the panel reads what is
 installed, not what you are about to install.
 
@@ -49,7 +49,7 @@ Remove-Item -Recurse -Force "$d\Cache","$d\Code Cache","$d\GPUCache","$d\Network
 The plugin was installed from the GitHub repository root, not from npm. The repository root
 is a manifest shim; the entry point lives in `npm-package/lib/index.js`.
 
-Fix: uninstall that entry, then install `dsh-kb-rag@1.7.1` from npm in the plugin panel. Do
+Fix: uninstall that entry, then install `dsh-kb-rag@1.7.2` from npm in the plugin panel. Do
 not choose the `github:` source for normal use.
 
 ## The panel shows `.hotload\...\package.json` missing
@@ -57,14 +57,14 @@ not choose the `github:` source for normal use.
 That is stale metadata from an earlier local preview. It does not block a normal install by
 itself.
 
-Fix: uninstall the plugin, restart DSH, install 1.7.1 again. If the message survives, clear
+Fix: uninstall the plugin, restart DSH, install 1.7.2 again. If the message survives, clear
 the cache as in the 1.6.7 section.
 
 ## Install succeeds but there are no `kb_*` tools
 
 Check, in order:
 
-1. The installed version is 1.7.1 (command above).
+1. The installed version is 1.7.2 (command above).
 2. DSH was restarted after installing.
 3. The conversation is new. Tools are injected at session creation.
 4. The desktop profile lists the bundle. In

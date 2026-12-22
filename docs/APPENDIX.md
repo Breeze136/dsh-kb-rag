@@ -48,7 +48,7 @@ The MCP surface is the same minus `kb_queue` / `kb_scope`, plus `kb_mcp_status` 
 
 ## Install details
 
-**DSH desktop (recommended).** Settings → Plugins → Add plugin → enter `dsh-kb-rag@1.7.1` (or the project URL) → install **1.7.1**; the session
+**DSH desktop (recommended).** Settings → Plugins → Add plugin → enter `dsh-kb-rag@1.7.2` (or the project URL) → install **1.7.2**; the session
 skills land in `<DSH_HOME>/skills` (13 rule skills, `00-index` from the npm package, and the
 `kb-paper/` directory); restart DSH; start a new conversation. The full walkthrough — dependencies, a
 machine with no system Python, model mirrors — is [docs/INSTALL.md](INSTALL.md).
@@ -63,7 +63,7 @@ and reports what it skipped.
 npx dsh-kb-rag install --agent codex        # or claude-code
 ```
 
-**Already on 1.6.8?** Uninstall the old entry, restart DSH, install 1.7.1 (additive). The library
+**Already on 1.6.8?** Uninstall the old entry, restart DSH, install 1.7.2 (additive). The library
 auto-migrates v4 → v6 (additive only); no re-ingest is needed. Figures for already-indexed papers
 arrive through `kb_figures({all: true})` or the next ingest. See
 [docs/UPGRADE-1.7.0.md](UPGRADE-1.7.0.md).
@@ -99,7 +99,7 @@ Measured on Windows, CPU inference, a 248-document / 20,760-chunk library:
 | `deep` query, warm | **1.4–1.9 s** |
 | Re-ingest unchanged folder | **2.17 s** (about 40× faster) |
 | First model download | **107.7 s / 1.15 GiB** (mirror) |
-| Test suite | **28 suites / 1080 assertions / ~130 s** |
+| Test suite | **35 suites / 1254 assertions / ~180 s** (fast; `--all`: 38 suites / 1264 assertions) |
 
 The full table, device handling and per-stage numbers are in
 [docs/TECHNICAL.md](TECHNICAL.md#12-实测性能). Device failures degrade to CPU instead of
@@ -210,11 +210,14 @@ More: [docs/TECHNICAL.md](TECHNICAL.md#14-已知限制) and [docs/BACKLOG.md](BA
 python kb_engine.py library '{"kb_root": "<kb-root>", "target": "<library-dir>"}'
 ```
 
-- Classification scores title / journal / body keywords (title ×3, journal ×2, body ×1); anything
-  below the threshold goes to `00-uncategorized` instead of being guessed.
+- **No field taxonomy or keywords are built in**: without `<kb-root>/taxonomy.json` nothing is
+  auto-classified and every document goes to `00-uncategorized`. A taxonomy is opt-in and
+  user-supplied (domain labels, keywords and subdomains are yours).
+- When a taxonomy is supplied, classification scores title / journal / body keywords
+  (title ×3, journal ×2, body ×1); anything below the threshold goes to `00-uncategorized`.
 - Hard links by default; same volume costs no extra space and deleting a file in the tree never
   touches the library PDF. Cross-volume falls back to copy.
-- Drop a `taxonomy.json` in the kb root to override the built-in field table.
+- Drop your own `taxonomy.json` in the kb root to enable classification for your fields.
 - Set `KB_LIBRARY_DIR=<library-dir>` once and every finished `kb_fetch` / queue run rebuilds it.
 - `budget_s` (or `KB_BATCH_BUDGET_S`) caps a batch; unfinished items come back as `skipped` with a
   reason, and the model download ignores the cap.

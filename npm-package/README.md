@@ -21,11 +21,9 @@ that, search and ingest work offline.
 > DOI and citation provenance, plus real figures. Good for “chat with my PDFs privately”, “Zotero AI
 > search”, “paper Q&A with citations” and “MCP server for papers”.
 
-> **Latest version 1.7.1.** This patch adds an opt-in local call log (`KB_CALL_LOG=1`; queries and
-> arguments are not recorded), stale-task detection and `budget_s` pass-through for the download
-> queue, `mcp<2` vendoring for the npm adapters, and scoped retrieval through `filters.doc_id` /
-> `filters.path_prefix`. Install the explicit version when using a package manager with a minimum
-> release age, so it cannot silently resolve to an older release.
+> **Latest version in this build · 1.7.2.** Run `/kb setup` to install Python
+> dependencies and both models in one background task. A temporary PDF checks ingestion,
+> hybrid retrieval and reranking before setup reports success.
 
 ---
 
@@ -112,26 +110,28 @@ MCP server and the per-host adapters are thin faces over it.
 
 ## Install
 
-**DSH desktop (recommended).** Open **Settings → Plugins → Add plugin**, enter `dsh-kb-rag@1.7.1`
-(or the project address `https://github.com/Breeze136/dsh-kb-rag`), install **1.7.1**, restart DSH,
-start a new conversation. The desktop app must be 0.2.1 or newer (0.3.0-rc.2 tested). The plugin
-registers its bundled skills automatically, so the assistant can call them in the first session.
-The one-paste installer below is still the way to prepare the Python environment and models; it
-also writes an editable copy of the skills into `<DSH_HOME>/skills`.
+**DSH desktop, 1.7.2.** In **Settings → Plugins → Add plugin**, install `dsh-kb-rag@1.7.2`. Restart DSH and open a new conversation.
+Run `/kb setup` to install the Python dependencies and both models. Keep DSH open while
+the background task runs. When the temporary PDF passes ingestion, hybrid search and reranking,
+import a PDF and ask a question about it. Use `/kb status` to check readiness.
+For a standalone installation, finish the script before restarting DSH.
 
-**One paste.** Hand the prompt in
-[docs/INSTALL.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/INSTALL.md) to DSH. It
-detects the DSH runtime, builds a private venv, downloads the models, and on DSH desktop 0.3+ guides
-you through **Settings → Plugins → Add plugin** for the plugin itself (the desktop profile is owned
-by the app). It verifies the result and reports what it skipped. It also writes the **15 skill entries** into
-`<DSH_HOME>/skills` — a file you edited locally is kept unless you force it
-(`-ForceSkills` / `FORCE_SKILLS=1`). You approve the commands; it does the work.
+**Where data lives (1.7.2+).** The default is one shared data root per machine: library
+`<data_root>/kb`, models `<data_root>/models/huggingface/hub`; Windows recommends the largest
+non-system fixed drive with ≥2 GiB free (`<drive>:\kb-rag-data`), else `%LOCALAPPDATA%\kb-rag\data`.
+The shared pointer is `%LOCALAPPDATA%\kb-rag\config.json` (`${XDG_CONFIG_HOME:-~/.config}/kb-rag/config.json`
+on POSIX), used by DSH, MCP and CLI. Check it with `/kb status` or
+`python kb_engine.py root show '{}'`. Existing workspace `.kb` libraries are not auto-scanned:
+set `KB_RAG_ROOT` or `config.json`'s `kb_root` (or pass `kb_root`) to keep using an old one.
+Explicit `HF_HUB_CACHE` / `HUGGINGFACE_HUB_CACHE` / `HF_HOME` still win for model caching.
 
-**CLI (legacy web/headless profile).**
-
-```bash
-dsh plugin --profile web add dsh-kb-rag@1.7.1
-```
+**Windows accelerated-install bundle.** With CPython 3.12 x64 installed, extract the bundle to a short
+local path and run `install.cmd`. The bundle supplies both models and 71 locked wheels;
+the installer first installs them offline, then installs only the 8 locked PyMuPDF-family and
+exclusive wheels (~80 MB), trying a domestic mirror first and falling back to official PyPI.
+For a fully offline machine, put those 8 matching wheels in a directory and set
+`KB_PYMUPDF_WHEEL_DIR` to it. The desktop plugin must also be installed in DSH.
+Once verification finishes, restart DSH, open a new conversation and run `/kb status`.
 
 **Optional: kb-paper pipeline deps.** If you use the kb-paper (evidence → argument → draft → Word)
 pipeline, its scripts need `PyYAML` and `python-docx`. They are **not** part of the default install
@@ -158,7 +158,7 @@ top-level command (~25 B: completion time, origin, command, status, duration) un
 local log directory. Off by default; queries, arguments and document content are never stored.
 See [docs/TECHNICAL.md](https://github.com/Breeze136/dsh-kb-rag/blob/main/docs/TECHNICAL.md) §9.7.
 
-**Already on 1.6.8?** Uninstall the old entry, restart DSH, install 1.7.1. The library auto-migrates
+**Already on 1.6.8 or 1.7.1?** Uninstall the old entry, restart DSH, install 1.7.2. The library auto-migrates
 v4 → v6 (additive only: `figures` in v5, one more additive step in v6); no re-ingest is needed. Figures for already-indexed papers
 arrive through `kb_figures({all: true})` or the next ingest.
 

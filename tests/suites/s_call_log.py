@@ -266,8 +266,9 @@ def _workspace_checks(ctx):
 def _source_checks(ctx):
     index = (REPO / "npm-package" / "lib" / "index.js").read_text(encoding="utf-8")
     blocks = re.findall(r"argv:\s*\[python,\s*ENGINE_PATH[^\]]*\]", index)
-    ctx.check("DSH 三处引擎启动（serve/一次性/models_download）都带来源标记",
-              len(blocks) == 3 and all("ENGINE_ORIGIN_ARG" in b for b in blocks),
+    ctx.check("DSH 四处引擎启动（serve/一次性/models_download/root）都带来源标记",
+              len(blocks) == 4 and all("ENGINE_ORIGIN_ARG" in b for b in blocks)
+              and any('"root"' in b for b in blocks),
               len(blocks))
 
     spec = importlib.util.spec_from_file_location(

@@ -490,7 +490,7 @@ def run(ctx):
         ctx.check("%s：卡片标题写「访问 N 篇」" % label, "kb-rag 访问文献" in text)
         ctx.check("%s：始终内置固定蓝引用块卡片，且没有「字」开关/localStorage" % label,
                   "QUOTE_CARD_CSS" in text and "applyQuoteCardCss" in text
-                  and '[class*="_markdown"] blockquote{' in text
+                  and '[class*="markdown"] blockquote{' in text
                   and "rgba(74,140,247,.055)!important" in text
                   and "border-left:4px solid #4a8cf7!important" in text
                   and "border-radius:0 9px 9px 0!important" in text

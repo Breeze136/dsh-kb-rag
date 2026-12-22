@@ -49,7 +49,7 @@ const USAGE = `dsh-kb-rag-install — DSH 插件一键安装（转发到 scripts
 
 缺省行为：默认预下载模型（等价于 --models）且免交互（等价于 --yes）；
   依赖装进 <DSH_HOME>/kb-rag/venv（不在系统 Python 里装），解释器写进 <DSH_HOME>/kb-rag/python.txt。
-  预下载很慢 / 离线：加 --no-models（首次检索时会再试）。
+  高级选项 --no-models 跳过下载和检索验收，首次入库前请在 DSH 输入 /kb setup。
   只预览不写入：--dry-run。
   换 venv 目录：--venv-dir D:\\kbpy；坚持装进系统 Python：--no-venv。
   技能默认保留 <DSH_HOME>/skills 里本地改过的同名文件；想覆盖：--force-skills。

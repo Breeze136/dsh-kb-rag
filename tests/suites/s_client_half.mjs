@@ -177,8 +177,15 @@ if (sameVersion) {
 const npmClientSource = readFileSync(join(REPO, 'npm-package', 'lib', 'client.js'), 'utf8');
 rep.check('npm 客户端不再使用 0.2 的 --ds-color-* token',
   !/--ds-color-/.test(npmClientSource) && /--dsw-alias-brand-primary/.test(npmClientSource));
-rep.check('内置固定蓝卡片的 Markdown 选择器兼容 0.3 的 <hash>_markdown 类名',
-  /\[class\*="_markdown"\]/.test(npmClientSource) && !/_markdown_/.test(npmClientSource));
+rep.check('内置固定蓝卡片的 Markdown 选择器用 [class*="markdown"] 兼容各版本根类名',
+  /\[class\*="markdown"\]/.test(npmClientSource) && !/_markdown_/.test(npmClientSource));
+const npmPackage = JSON.parse(readFileSync(join(REPO, 'npm-package', 'package.json'), 'utf8'));
+rep.check('客户端入口声明 immediately=true（样式在页面启动时加载，不等 kb 工具首次出现）',
+  npmPackage?.dsh?.client?.immediately === true);
+rep.check('检索/入库卡片用固定蓝底与蓝色左条（不再跟随宿主 bg-layer-1 变成黑色）',
+  /blueCardBg = "rgba\(74,140,247,\.06\)"/.test(npmClientSource)
+  && /borderLeft: "4px solid #4a8cf7"/.test(npmClientSource)
+  && !/background: "var\(--dsw-alias-bg-layer-1/.test(npmClientSource));
 
 // 两半的实现要一致（同一份渲染逻辑，只有模块形态/引号风格不同）——
 // plugin/ 冻结时（1.6.8 只更新 npm 主路径）跳过这部分，npm 侧断言的覆盖不变。

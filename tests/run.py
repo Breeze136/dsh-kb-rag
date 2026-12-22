@@ -35,6 +35,34 @@ import guards                                                      # noqa: E402
 # 需要验证日志的 suite 通过 Engine(env_extra=...) 显式开启并指向 ctx.tmpdir()。
 os.environ["KB_CALL_LOG"] = "0"
 os.environ.pop("KB_CALL_LOG_DIR", None)
+# Tests must never create or mutate the user's real shared data-root pointer.
+# A suite that exercises root show/init/set overrides KB_RAG_CONFIG itself.
+if not os.environ.get("KB_RAG_CONFIG"):
+    import tempfile
+    _test_run_root = Path(tempfile.gettempdir()) / "kb-rag-tests" / ("run-%d" % os.getpid())
+    _test_kb_root = _test_run_root / "default-data"
+    _test_cfg = _test_run_root / "config.json"
+    try:
+        _test_run_root.mkdir(parents=True, exist_ok=True)
+        # Pre-seed the pointer so no test command ever auto-picks a real drive
+        # (previously an empty temp pointer made the recommended root be F:\kb-rag-data).
+        _test_cfg.write_text(json.dumps({"version": 1, "data_root": str(_test_kb_root)}),
+                             encoding="utf-8")
+        os.environ["KB_RAG_CONFIG"] = str(_test_cfg)
+    except OSError:
+        pass
+# Model-cache env: keep tests off the network and out of any new data root.
+# If the operator did not set one, reuse the existing read-mostly HF cache that
+# guards.models_cached() itself looks at (instead of letting the temp config
+# point model loading at an empty directory).
+if not any((os.environ.get(k) or "").strip() for k in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME")):
+    _existing_hf = Path.home() / ".cache" / "huggingface" / "hub"
+    if _existing_hf.is_dir():
+        os.environ["HF_HUB_CACHE"] = str(_existing_hf)
+# Hermetic tests: an operator's shell may set HF_ENDPOINT to a mirror (or enable
+# mirror-first); suites that exercise direct/mirror routing set/restore their own values.
+for _hermetic_key in ("HF_ENDPOINT", "KB_HF_PROBE", "KB_HF_MIRROR_FIRST"):
+    os.environ.pop(_hermetic_key, None)
 
 # Windows 控制台默认 GBK：中文/特殊符号会直接抛 UnicodeEncodeError（并连带报告写不出来）。
 for _stream in (sys.stdout, sys.stderr):

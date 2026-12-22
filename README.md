@@ -252,10 +252,24 @@ There is no hard floor: anything that can run Python can run kb-rag; the differe
 
 ## Installation
 
-**DSH desktop.** Settings → Plugins → Add plugin → enter `dsh-kb-rag` (or the project address
-`https://github.com/Breeze136/dsh-kb-rag`) → install version **1.7.1** → restart DSH → open a new
-conversation. On first run, you are prompted to download the ~**1.15 GiB** local model; you can also run `/kb setup`
-in a conversation.
+**DSH desktop.** Install the `dsh-kb-rag@1.7.2` plugin, restart DSH, and open a new conversation.
+Run `/kb setup` and keep DSH open. The background job installs the dependencies and both models,
+then checks PDF ingestion, hybrid search and reranking in a temporary library. Once it passes,
+import your first PDF in the same session. See [Quickstart](QUICKSTART.md) for the Windows
+accelerated-install bundle (models and 71 wheels are bundled; PyMuPDF and its exclusive dependencies
+are downloaded on first install) and
+[Installation](docs/INSTALL.md) for full installation, upgrade and troubleshooting steps.
+
+**Where data lives (1.7.2+).** One shared data root per machine: the library is at
+`<data_root>/kb` and models at `<data_root>/models/huggingface/hub`. On Windows the recommended
+default is `<free non-system fixed drive>:\kb-rag-data` (largest remaining space, at least 2 GiB),
+else `%LOCALAPPDATA%\kb-rag\data`; POSIX uses `~/kb-rag-data`. The pointer is
+`%LOCALAPPDATA%\kb-rag\config.json` (`${XDG_CONFIG_HOME:-~/.config}/kb-rag/config.json` on POSIX),
+shared by DSH, MCP and CLI. Inspect it with `python kb_engine.py root show '{}'` or `/kb status` in DSH.
+Existing workspace `.kb` / `~/.kb-rag` libraries are **not scanned or merged**; point back explicitly
+with `KB_RAG_ROOT`, a config `kb_root`, or a per-call `kb_root`. Explicit `HF_HUB_CACHE` /
+`HUGGINGFACE_HUB_CACHE` / `HF_HOME` still override the configured model cache.
+Read [Upgrading to 1.7.2](docs/UPGRADE-1.7.2.md) before upgrading: old libraries and model caches are not adopted automatically.
 
 **Codex / Claude Code.**
 
@@ -281,7 +295,7 @@ Day to day, just describe the task. When you want to try something new and do no
 - **Record current progress**: put non-confidential experimental progress in a Markdown file you
   create in the workspace (any name, e.g. `PROGRESS.md`), and point the model to that file when
   you want it to pick up the latest progress.
-- **Commands**: `/kb setup` starts model preparation and `/kb status` shows the status;
+- **Commands**: `/kb setup` installs dependencies and verifies both models, and `/kb status` shows the status;
   `/kb on`, `/kb off`, `/kb policy`, `/kb format`, `/kb scope`, `/kb strict`, `/kb thorough` and
   `/kb save` are rarely needed day to day.
 - **Local call log (opt-in)**: with `KB_CALL_LOG=1`, the engine appends one compact CSV row per

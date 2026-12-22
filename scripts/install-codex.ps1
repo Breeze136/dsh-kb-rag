@@ -13,7 +13,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-codex.ps1 -DryRun
 #   ... -Force                              # 强制重装（改过 agents\codex\** 模板后必须带它）
 #   ... -Doctor                             # 体检，只读
-#   ... -Uninstall                          # 卸插件（不删知识库 ~\.kb-rag）
+#   ... -Uninstall                          # 卸插件（不删知识库；1.7.2 默认在共享数据根，旧环境可能 ~\.kb-rag）
 #   ... -Python "C:\Python312\python.exe" -KbRoot "D:\kb" -Format markdown
 #   ... -InstallCodex                       # 缺 codex CLI 时顺带 npm i -g @openai/codex
 #   ... -Venv                               # 显式要求建 venv（1.7.0 起**默认就建**，这个开关只为兼容旧命令行）
@@ -602,7 +602,25 @@ if (-not $Layout) {
   exit 1
 }
 if (-not $KbRoot) {
-  if ($env:KB_RAG_ROOT) { $KbRoot = $env:KB_RAG_ROOT } else { $KbRoot = Join-Path $env:USERPROFILE ".kb-rag" }
+  if ($env:KB_RAG_ROOT) {
+    $KbRoot = $env:KB_RAG_ROOT
+  } else {
+    # 1.7.2: read the shared config first; real install resolves/creates it with Python below.
+    $cfgPath = Get-KbragConfigPath
+    $cfgObj = Read-KbragConfig
+    if ($cfgObj) {
+      $cfgDir = Split-Path -Parent $cfgPath
+      if ($cfgObj.kb_root) {
+        $pKb = [string]$cfgObj.kb_root
+        if (-not [System.IO.Path]::IsPathRooted($pKb)) { $pKb = Join-Path $cfgDir $pKb }
+        $KbRoot = [System.IO.Path]::GetFullPath($pKb)
+      } elseif ($cfgObj.data_root) {
+        $pData = [string]$cfgObj.data_root
+        if (-not [System.IO.Path]::IsPathRooted($pData)) { $pData = Join-Path $cfgDir $pData }
+        $KbRoot = Join-Path ([System.IO.Path]::GetFullPath($pData)) "kb"
+      }
+    }
+  }
 }
 if (-not $Format) { if ($env:KB_MCP_FORMAT) { $Format = $env:KB_MCP_FORMAT } else { $Format = "terminal" } }
 if (-not $Mirror -and $env:PIP_INDEX_URL) { $Mirror = $env:PIP_INDEX_URL }
@@ -630,7 +648,7 @@ if ($Unattended -and $mode -eq "install") {
 }
 Write-Info ("仓库根：" + $Layout.Root)
 Write-Info ("物化目录：" + $TargetDir)
-Write-Info ("知识库：" + $KbRoot)
+Write-Info ("知识库：" + $(if ($KbRoot) { $KbRoot } else { "（定位 Python 后按共享 config.json 解析）" }))
 Write-Info ("输出格式：" + $Format)
 
 # ---------- 1. 解释器
@@ -655,6 +673,17 @@ if ($mode -eq "uninstall") {
   Write-Ok ("Python " + $basePyInfo.Version + "  " + $basePyInfo.Exe + "  （来源：" + $basePyInfo.Source + "）")
   $py = [pscustomobject]@{ Exe = $basePyInfo.Exe; Version = $basePyInfo.Version }
   Set-KbragRunPython $py.Exe
+  if (-not $KbRoot) {
+    # install: root ensure writes recommended default only when no config exists;
+    # dry-run / doctor: root show is read-only and never creates the pointer.
+    $rootAction = if ($mode -eq "install" -and -not $DryRun) { "ensure" } else { "show" }
+    $rootRes = Invoke-KbragRootCommand -PythonExe $py.Exe -Engine $Layout.Engine -Action $rootAction
+    if ($rootRes.Ok -and $rootRes.Json -and $rootRes.Json.kb_root) {
+      $KbRoot = [string]$rootRes.Json.kb_root
+    } else {
+      Write-Warn2 ("共享数据根解析失败，退回旧默认 ~/.kb-rag：" + $rootRes.Error)
+    }
+  }
   # -Doctor 是真只读：不建 venv、不写 python.txt、不跑 pip。体检对象换成
   # "宿主实际会用的那个解释器"：物化 .mcp.json 的 command → python.txt → 共享 venv → 基础解释器。
   # （早先 doctor 会顺手建 venv 并写 python.txt，与文档写的"只读体检"不符。）
@@ -886,6 +915,8 @@ if ($py) {
 } else {
   Write-Info "无解释器，跳过（卸载模式）"
 }
+
+if (-not $KbRoot) { $KbRoot = Join-Path $env:USERPROFILE ".kb-rag" }
 
 # ---------- 4. 物化 + 冒烟
 Write-Step "[4/7] 物化自包含插件（.mcp.json / skills / mcp\*.py / kb_engine.py）"

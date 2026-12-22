@@ -16,7 +16,25 @@ ENGINE = Path(__file__).resolve().parent.parent / "kb_engine.py"
 #: 与 ENGINE 同一个对象，供调用方（server.py 的能力探测）表达"引擎是否存在"。
 ENGINE_PATH = ENGINE
 ENGINE_ORIGIN_ARG = "--kb-origin=mcp"   # 1.7.1 本地调用日志：来源=mcp
-DEFAULT_KB_ROOT = os.environ.get("KB_RAG_ROOT", str(Path.home() / ".kb-rag"))
+def _resolve_default_kb_root():
+    """Resolve through kb_engine's shared config; fall back to legacy defaults if import fails."""
+    try:
+        root_dir = str(Path(__file__).resolve().parent.parent)
+        if root_dir not in sys.path:
+            sys.path.insert(0, root_dir)
+        import kb_engine
+        return kb_engine.resolve_kb_root(None, auto_init=True)
+    except Exception:
+        return os.environ.get("KB_RAG_ROOT") or str(Path.home() / ".kb-rag")
+
+
+# Kept for callers/tests that import the constant; runtime code should call
+# default_kb_root() so a later `root set` is observed without restarting.
+DEFAULT_KB_ROOT = _resolve_default_kb_root()
+
+
+def default_kb_root():
+    return _resolve_default_kb_root()
 # 默认用当前解释器（MCP 服务由哪个 Python 拉起就用哪个），避免裸 "python" 命中错误解释器；
 # 可用 KB_RAG_PYTHON 显式覆盖。
 PYTHON = os.environ.get("KB_RAG_PYTHON") or sys.executable

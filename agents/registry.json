@@ -15,7 +15,7 @@
         "mcp-app"
       ],
       "install": "npx dsh-kb-rag install --agent codex",
-      "notes": "插件形态：.codex-plugin/plugin.json + .mcp.json + skills/kb-rag，市场名 dsh-kb-rag，插件 id kb-rag@dsh-kb-rag（随 1.7.1 发布）"
+      "notes": "插件形态：.codex-plugin/plugin.json + .mcp.json + skills/kb-rag，市场名 dsh-kb-rag，插件 id kb-rag@dsh-kb-rag（随 1.7.2 发布）"
     },
     {
       "id": "claude-code",

@@ -280,7 +280,7 @@ node agents/install.mjs --list                            # 列出 registry.json
 |---|---|
 | `--agent <id>` | 目标适配器（默认 `codex`） |
 | `--python <path>` | 指定解释器（默认探测 `python`/`python3`/`py -3`） |
-| `--kb-root <path>` | 知识库目录（默认 `KB_RAG_ROOT` 或 `~/.kb-rag`） |
+| `--kb-root <path>` | 知识库目录（默认优先 `KB_RAG_ROOT`，否则按共享 `config.json` 的 `kb_root` / `data_root/kb` 解析；首次真实安装可写推荐默认，旧 `~/.kb-rag` 仅显式指定） |
 | `--skip-pip` | 跳过依赖安装（依赖已就绪时） |
 | `--with-app` | 启用 MCP App 卡片（注入 `KB_MCP_APP=1`）；默认不启用——宿主渲染面未经真机验证时不默认开 |
 | `--force` | 强制重装：`host-cli` 先卸市场/插件再装；`files` 强制重写全部动作并重跑握手。**改过 `agents/<agent>/**` 模板后必须用它**——宿主按版本号缓存插件、files 策略也会命中 `already installed` 而不刷新 |
@@ -340,7 +340,7 @@ node agents/print-mcp-config.mjs --write ~/.<host>/mcp.json   # 合并写入（�
 
 要点（为什么不是相对路径）：这些宿主按**自己的** cwd 起进程，所以脚本一律输出绝对路径
 （解释器 / `mcp-server/server.py` / `KB_RAG_ROOT`）。实测从任意 cwd 起这份配置：
-`serverInfo kb-rag 1.7.1`（版本串跟插件版本走，即当前发布版本 1.7.1）、14 工具、`kb_search` 正常出卡片。
+`serverInfo kb-rag 1.7.2`（版本串跟插件版本走，即当前发布版本 1.7.2）、14 工具、`kb_search` 正常出卡片。
 `--agent <id>` 只是借用某个适配器的默认 `ui.format`，纯 MCP 宿主不需要它。
 
 ---

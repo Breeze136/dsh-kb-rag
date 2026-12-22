@@ -232,13 +232,16 @@ npx dsh-kb-rag install --agent codex --with-paper
 
 - Python 3.10+；Node 18+ 只有安装器需要，引擎本身不需要。只用 MCP 或命令行时不需要 DSH。
 - `quick` 只需嵌入模型（约 95 MB）；`deep` 才会加载重排模型（约 1.1 GB）。
-- 首次安装需要联网；模型下载完成后，检索可以离线进行。
+- 通过网络安装时需要下载依赖和两个模型。Windows 加速安装版预置 71 个 wheel（PyTorch、NumPy、FAISS、sentence-transformers、Pillow 等）和两个模型；首次安装只需联网下载 PyMuPDF 及其独占依赖共 8 个 wheel（约 80 MB），优先走国内镜像。说明见 [快速上手](QUICKSTART.md)。
 
 ---
 
 ## 安装
 
-**DSH 桌面端。** 设置 → 插件 → 添加插件 → 输入 `dsh-kb-rag`（或项目地址 `https://github.com/Breeze136/dsh-kb-rag`）→ 安装 **1.7.1** → 重启 DSH → 新建会话。首次运行按提示下载约 **1.15 GiB** 的本地模型；也可以在对话中执行 `/kb setup`。
+**DSH 桌面端。** 1.7.2 的安装流程见 [快速上手](QUICKSTART.md)。安装并启用 `dsh-kb-rag@1.7.2` 插件，重启 DSH，在新会话输入 `/kb setup`。后台任务会一次装齐依赖和两个模型，验收通过后再导入第一篇 PDF；完整说明见 [安装文档](docs/INSTALL.md)。
+
+**数据放在哪。** 1.7.2 起默认一台电脑一个数据根：库在 `<data_root>/kb`，模型缓存在 `<data_root>/models/huggingface/hub`；Windows 优先推荐剩余空间最大的非系统固定盘（如 `D:\kb-rag-data`），否则 `%LOCALAPPDATA%\kb-rag\data`。指针是 `%LOCALAPPDATA%\kb-rag\config.json`，DSH / MCP / CLI 共用；可用 `python kb_engine.py root show '{}'` 或 DSH 的 `/kb status` 查看。旧工作区 `.kb` 与旧 `~/.kb-rag` 不自动扫描/合并：用 `KB_RAG_ROOT`、`config.json` 的 `kb_root` 或单次 `kb_root` 显式指回即可；`HF_HUB_CACHE` / `HF_HOME` 仍优先于配置的模型缓存。
+升级前请先读 [升级到 1.7.2](docs/UPGRADE-1.7.2.md)：旧库与旧模型缓存不会自动沿用，升级后先确认库根与缓存再入库。
 
 **Codex / Claude Code。**
 
@@ -257,7 +260,7 @@ npx dsh-kb-rag install --agent codex        # 或 claude-code
 > [我在做 <课题>，研究内容是……，研究策略是……。现在要尝试一个新方法，还没有头绪：帮我检索哪些条件靠谱，附上具体实验参数和相关插图；最后定下实验参数的那篇文献，我要亲自核对。]
 
 - **记录当前进展**：把非涉密的实验进展写进工作区里你自己创建的 Markdown 文件（名称随意，例如 `PROGRESS.md`），需要时让模型读这个文件。
-- **命令**：`/kb setup` 可以手动准备模型，`/kb status` 查看状态；`/kb on`、`/kb off`、`/kb policy`、`/kb format`、`/kb scope`、`/kb strict`、`/kb thorough`、`/kb save` 这些日常基本用不到。
+- **命令**：`/kb setup` 执行完整安装和检索验收，`/kb status` 查看状态；`/kb on`、`/kb off`、`/kb policy`、`/kb format`、`/kb scope`、`/kb strict`、`/kb thorough`、`/kb save` 这些日常基本用不到。
 - **本地调用日志（可选）**：设置 `KB_CALL_LOG=1` 后，引擎把每条顶层命令记录为一行紧凑 CSV（约 25 B，只含时间/来源/命令/状态/耗时），写入用户本地目录；默认关闭，不记录查询、参数或文档内容。路径、容量与隐私边界见 [docs/TECHNICAL.md](docs/TECHNICAL.md) §9.7。
 
 ---

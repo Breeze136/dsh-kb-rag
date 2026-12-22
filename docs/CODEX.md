@@ -41,7 +41,7 @@ kb-rag-code\
 | `-Force` | 备份 `~/.codex/config.toml` → 卸插件/市场 → 重装（改过 `agents\codex\**` 模板后必须带） |
 | `-Uninstall` | 卸插件 + 卸市场 + 删物化目录，**不动**知识库 |
 | `-Python <exe>` | 指定解释器（系统 Python 的 numpy/scipy 打架时用） |
-| `-KbRoot <dir>` | 知识库目录（默认 `~/.kb-rag`） |
+| `-KbRoot <dir>` | 显式知识库目录；未传时按 1.7.2 共享 `config.json` 解析，首次真实安装可写推荐默认。`scripts/install-codex.ps1` 与 `npx dsh-kb-rag install --agent codex` 一致 |
 | `-Unattended` | 不提问 + 可选步骤失败/超时跳过并记录（`install-summary.json`）；CORE 重试后 exit 1；**模型 MUST 不跳** |
 | `-Venv` / `-VenvDir <dir>` | 建独立 venv 再装依赖（默认 `<DSH_HOME>\kb-rag\venv`；已有旧 `%LOCALAPPDATA%\kb-rag\python` 则复用） |
 | `-SkipPip` / `-SkipSmoke` | 跳过依赖安装 / 跳过冒烟（排障用） |
@@ -96,7 +96,7 @@ npx dsh-kb-rag --list                              # 看当前支持哪些 agent
 npx dsh-kb-rag install --agent codex --python "C:/python312/python.exe" --kb-root "D:/kb"
 ```
 
-不传 `--kb-root` 时用环境变量 `KB_RAG_ROOT`，再退回 `~/.kb-rag`。
+不传 `--kb-root` 时优先 `KB_RAG_ROOT`；否则按共享 `%LOCALAPPDATA%\kb-rag\config.json`（POSIX `${XDG_CONFIG_HOME:-~/.config}/kb-rag/config.json`）的 `kb_root` / `data_root/kb` 解析，首次真实安装时可写入推荐默认。旧脚本 `scripts/install-codex.ps1` 的 `-KbRoot` 也走同一解析（dry-run/doctor 只读，不写配置）。
 
 ---
 
@@ -123,7 +123,7 @@ marketplace/
     └── kb_engine.py                           # 引擎随插件走，不依赖 npm 包是否还在
 ```
 
-`codex plugin add` 会把这个目录拷到 `~/.codex/plugins/cache/dsh-kb-rag/kb-rag/1.7.1/` 并在
+`codex plugin add` 会把这个目录拷到 `~/.codex/plugins/cache/dsh-kb-rag/kb-rag/1.7.2/` 并在
 `~/.codex/config.toml` 自动写两条：
 
 ```toml
@@ -143,7 +143,7 @@ enabled = true
 ## 3. 验证
 
 ```bash
-codex plugin list | grep kb-rag      # kb-rag@dsh-kb-rag  installed, enabled  1.7.1
+codex plugin list | grep kb-rag      # kb-rag@dsh-kb-rag  installed, enabled  1.7.2
 codex mcp list | grep kb-rag         # 能看到 kb-rag，Status=enabled，Env 里有 KB_MCP_FORMAT/KB_RAG_ROOT
 npx dsh-kb-rag install --agent codex --doctor
 ```
@@ -234,7 +234,7 @@ npx dsh-kb-rag install --agent codex --uninstall
 ```
 
 做三件事：`codex plugin remove kb-rag@dsh-kb-rag`、`codex plugin marketplace remove dsh-kb-rag`、
-删掉物化目录。**不删** `~/.kb-rag`（知识库与模型缓存）。
+删掉物化目录。**不删**知识库与模型缓存（1.7.2 默认在共享数据根；旧环境可能是 `~/.kb-rag` 或工作区 `.kb`，用 `python kb_engine.py root show '{}'` 查实际路径）。
 
 ---
 
@@ -302,4 +302,3 @@ codex plugin add kb-rag@dsh-kb-rag
 导出的插件**自带运行时**（`mcp/*.py` + `kb_engine.py`），所以从市场装完即使不装 npm 包也能跑；
 `.pyc`、`__pycache__`、安装器私有清单已在导出时清掉。Claude Code 同一条命令换 `--agent claude-code`，
 导出结果可先 `claude plugin validate ./dist/claude-marketplace --strict` 自检。
-

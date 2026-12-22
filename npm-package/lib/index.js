@@ -4,8 +4,9 @@
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
-import { join as joinPath, extname, resolve as resolvePath } from "node:path";
+import { join as joinPath, extname, resolve as resolvePath, dirname as dirnamePath } from "node:path";
 import { readFileSync, readdirSync, existsSync, unlinkSync } from "node:fs";
+import * as fsSync from "node:fs";
 import { guidedDescription, resultNotes, makeThrottle, policyInventory } from "./guidance.js";
 import {
   createBundledSkillProvider,
@@ -76,6 +77,7 @@ async function pythonResolveWith(io) {
 }
 
 function apply(ctx) {
+  const loadedAt = Date.now();
   // inject 已声明 subprocess，正常情况下这里一定有值；保留兜底只为诊断注入被改坏的场景。
   const subprocess = ctx.get("subprocess");
   if (subprocess === undefined) {
@@ -498,7 +500,7 @@ function apply(ctx) {
       return;
     }
     st.askedAt = Date.now();
-    const root = typeof kbRoot === "string" && kbRoot.length > 0 ? kbRoot : workspaceOf(exec) + "/.kb";
+    const root = kbRootPath(kbRoot, exec);
     staleCountOf(root, exec).then(function (staleInfo) {
       const stale = staleInfo && staleInfo.n ? staleInfo.n : 0;
       const staleKind = staleInfo && staleInfo.kind ? staleInfo.kind : "none";
@@ -925,21 +927,17 @@ function apply(ctx) {
     return resp;
   }
 
-  async function runEngine(command, payload, exec) {
+  async function runEngine(command, payload, exec, options) {
     await depsGate; // 等 startup 探测 / KB_AUTO_PIP 自动安装结束（一次性，后续调用零开销）
-    if (Array.isArray(depStatus.missing) && depStatus.missing.length > 0) {
-      // 信封要能自己救自己：写出**本次实际用的解释器**（解析结果可能来自 KB_PYTHON /
-      // python.txt / venv / PATH，用户不知道是哪个），以及"只有 DSH"那台机器该看哪份文档。
-      const py = depStatus.python || "python";
-      throw new Error("kb-rag 缺少 Python 依赖: " + depStatus.missing.join(", ")
-        + "（当前解释器：" + py + "）。修复方式（任选其一）：① 在该解释器里装：\""
-        + py + "\" -m pip install " + depStatus.missing.join(" ")
-        + "；② 设置环境变量 KB_AUTO_PIP=1 后重启 DSH，插件将自动安装；"
-        + "③ 运行一键安装 npx --yes --package dsh-kb-rag -c 'dsh-kb-rag-install'（或随包脚本 scripts/install.ps1 / scripts/install.sh）；"
-        + "④ 只有 DSH、没有系统 Python 的机器：安装器会在 <DSH_HOME>/kb-rag/venv 建好环境并把解释器写进"
-        + " <DSH_HOME>/kb-rag/python.txt（插件优先读它），手工做法见仓库 docs/INSTALL.md；"
-        + "也可以直接设 KB_PYTHON 指向任意装好依赖的解释器。");
-    }
+    // 写库旁路也必须过安装验收门：fetch/queue_run 的 ingest=true 与 refreshStale 的 ingest
+    // 以前只走无参 setupBlock()，pending/restart 时仍会到达引擎。这里统一按写库路径处理。
+    const ingestWrite = command === "ingest" || command === "ingest_async" || command === "zotero"
+      || ((command === "fetch" || command === "queue_run")
+          && payload !== null && typeof payload === "object" && payload.ingest === true);
+    // models 是只读探测；修复流程带着旧的 setupError 时也要能确认两个模型缓存状态。
+    const probeBypass = options && options.allowSetupError === true && command === "models";
+    const block = probeBypass ? "" : setupBlock(ingestWrite);
+    if (block) throw new Error(block);
     const root = workspaceOf(exec);
     const d = await daemonFor(root, exec);
     // 读类命令不排长队：同一个 daemon 的请求是**串行**的（d.queue），ingest / figures /
@@ -1042,8 +1040,10 @@ function apply(ctx) {
 
   // kb_root 可能是相对的（引擎按自己的 cwd=工作区根解析）；宿主读进度文件要先归一到绝对路径。
   function kbRootPath(kbRoot, exec) {
-    const raw = typeof kbRoot === "string" && kbRoot.length > 0 ? kbRoot : workspaceOf(exec) + "/.kb";
-    return /^([A-Za-z]:[\\/]|[\\/]|~)/.test(raw) ? raw : joinPath(workspaceOf(exec), raw);
+    if (typeof kbRoot === "string" && kbRoot.length > 0) {
+      return kbHomeResolve(kbRoot, workspaceOf(exec));
+    }
+    throw new Error("知识库路径尚未初始化，请先执行 /kb setup 后重试。");
   }
 
   function jobsService() {
@@ -1151,7 +1151,8 @@ function apply(ctx) {
       if (now - hit.at < ttl) return hit.value;
     }
     try {
-      const resp = await runEngine("models", { kb_root: kbRoot, progress_dir: modelProgressDir() }, exec);
+      const resp = await runEngine("models", { kb_root: kbRoot, progress_dir: modelProgressDir() },
+        exec, { allowSetupError: true });
       modelProbes.set(key, { at: now, value: resp });
       while (modelProbes.size > 20) {
         const oldest = modelProbes.keys().next().value;
@@ -1201,12 +1202,313 @@ function apply(ctx) {
     };
   }
 
+  // 仅由用户的 /kb setup 启动。安装环境为 DSH 共享，同一插件实例只允许一个任务写入。
+  let activeSetup = null;
+  // 模型下载/修复任务也写共享 HF 缓存：同一插件实例同一时间只允许一个准备任务（跨会话）。
+  // 以前只有完整安装置 activeSetup，会话 A 修模型时会话 B 仍能起完整安装，二者并发写同一模型缓存。
+  let activeModelJob = null;
+  let setupError = "";
+  let setupErrorRecord = "";          // 错误绑定到的状态文件快照；外部更新后旧错误自动失效
+
+  function readSetupRecordSnapshot() {
+    const path = joinPath(modelProgressDir(), "setup-state.json");
+    try {
+      const raw = fsSync.readFileSync(path, "utf-8");
+      let record;
+      try {
+        record = JSON.parse(raw);
+      } catch (e) {
+        return { ok: false, exists: true, path, error: "parse: " + String(e && e.message || e) };
+      }
+      if (record === null || typeof record !== "object" || Array.isArray(record)) {
+        return { ok: false, exists: true, path, error: "top-level JSON must be an object" };
+      }
+      let st;
+      try { st = fsSync.statSync(path); }
+      catch (e) { return { ok: false, exists: true, path, error: "stat: " + String(e && e.message || e) }; }
+      return {
+        ok: true, exists: true, path, record, raw,
+        stamp: {
+          mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: Number(st.ino) || 0,
+        },
+      };
+    } catch (e) {
+      const missing = !!(e && (e.code === "ENOENT" || e.code === "ENOTDIR"));
+      return { ok: false, exists: !missing, missing, path, error: String(e && e.message || e) };
+    }
+  }
+
+  function setupSnapshotIdentity(snapshot) {
+    if (!snapshot || snapshot.ok !== true || !snapshot.record) return "";
+    return JSON.stringify([
+      snapshot.raw, snapshot.stamp.mtimeMs, snapshot.stamp.ctimeMs, snapshot.stamp.size, snapshot.stamp.ino,
+    ]);
+  }
+
+  function pendingSnapshotIdentity(snapshot) {
+    if (!snapshot || snapshot.ok !== true || !snapshot.record || snapshot.record.status !== "pending") return "";
+    return setupSnapshotIdentity(snapshot);
+  }
+
+  function samePendingSnapshot(snapshot, expected) {
+    return !!expected && pendingSnapshotIdentity(snapshot) === expected;
+  }
+
+  function bindSetupError(message, snapshot) {
+    setupError = String(message || "").slice(0, 600);
+    setupErrorRecord = setupSnapshotIdentity(snapshot);
+  }
+
+  function clearSetupError() {
+    setupError = "";
+    setupErrorRecord = "";
+  }
+
+  function currentSetupError() {
+    if (!setupError) return "";
+    const snap = readSetupRecordSnapshot();
+    if (!setupErrorRecord) {
+      // 没有对应记录的早期失败仍提示；但别用它遮挡其他进程刚写入的新状态。
+      return snap.exists ? "" : setupError;
+    }
+    return snap.ok && setupSnapshotIdentity(snap) === setupErrorRecord ? setupError : "";
+  }
+
+  function setupRecord() {
+    return readJsonQuiet(joinPath(modelProgressDir(), "setup-state.json"));
+  }
+
+  function writeSetupRecord(record) {
+    const path = joinPath(modelProgressDir(), "setup-state.json");
+    const tmp = path + ".tmp-" + process.pid;
+    try {
+      fsSync.mkdirSync(modelProgressDir(), { recursive: true });
+      fsSync.writeFileSync(tmp, JSON.stringify(record), "utf-8");
+      fsSync.renameSync(tmp, path);
+      return true;
+    } catch (e) {
+      console.error("[kb-rag] setup-state write failed:", String(e && e.message || e));
+      try { unlinkSync(tmp); } catch (e2) { /* ignore */ }
+      return false;
+    }
+  }
+
+  // 仅当文件仍是修复启动时那一条 pending 才允许用 verified 替换。
+  // 先写独立临时文件，最终重读紧挨 rename；读失败/记录消失/内容或元数据变化都按 stale 退出。
+  // 注意：fresh→rename 之间仍有极小窗口，这不是跨进程 CAS。install.ps1 仅串行它自己的
+  // 安装器（install.lock）；install.sh 与本函数不参与该锁，实际保障范围以回归与发布说明为准。
+  function promotePendingSetup(record, expectedPending) {
+    const path = joinPath(modelProgressDir(), "setup-state.json");
+    const tmp = path + ".tmp-" + process.pid;
+    try {
+      fsSync.mkdirSync(modelProgressDir(), { recursive: true });
+      fsSync.writeFileSync(tmp, JSON.stringify(record), "utf-8");
+      const fresh = readSetupRecordSnapshot();
+      if (!samePendingSnapshot(fresh, expectedPending)) {
+        try { unlinkSync(tmp); } catch (e) { /* ignore */ }
+        return "stale";
+      }
+      fsSync.renameSync(tmp, path);
+      return "saved";
+    } catch (e) {
+      console.error("[kb-rag] setup-state promote failed:", String(e && e.message || e));
+      try { unlinkSync(tmp); } catch (e2) { /* ignore */ }
+      return "failed";
+    }
+  }
+
+  function setupBlock(forIngest) {
+    if (activeSetup) return "正在安装依赖和两个模型，请保持 DSH 打开。后台任务验收通过后重试。";
+    if (forIngest) {
+      const install = setupRecord();
+      if (install && install.status === "restart" && install.at >= loadedAt) {
+        return "独立安装已完成。请完全退出并重开 DSH，在新会话中重试入库。";
+      }
+      if (activeModelJob && activeModelJob.verifying) {
+        return "模型已下载，首次准备正在验收 PDF 入库、混合检索和重排。请等待验收完成；若中断，重试 /kb setup。";
+      }
+    }
+    const lastSetupError = currentSetupError();
+    if (lastSetupError) return lastSetupError;
+    if (forIngest) {
+      const install = setupRecord();
+      if (install && install.status === "pending") {
+        return "安装尚未通过验收。若安装仍在运行，请等待完成。若已中断或验收失败，重试 /kb setup。";
+      }
+    }
+    if (depStatus.probed && depStatus.missing === null) {
+      return "无法启动或检查 Python。请先输入 /kb setup，让安装器检查 DSH 运行时并准备独立环境。";
+    }
+    if (Array.isArray(depStatus.missing) && depStatus.missing.length) {
+      return "缺少 Python 依赖 " + depStatus.missing.join(", ") + "。请先输入 /kb setup 完成安装。";
+    }
+    return "";
+  }
+
+  function startFullSetup(exec) {
+    const jobs = jobsService();
+    if (!jobs || activeModelJob) return null;
+    const state = { id: "" };
+    activeSetup = state;
+    try {
+      state.id = startJobCompat(jobs, {
+        kind: "kb-setup", label: "首次安装 · Python 依赖、向量模型、重排模型和 PDF 验收",
+        outputLimitBytes: 32768,
+        run(job) { return runFullSetup(job, state); },
+      }, exec);
+      return state.id;
+    } catch (e) {
+      if (activeSetup === state) activeSetup = null;
+      return null;
+    }
+  }
+
+  function runFullSetup(job, state) {
+    const sink = jobSink(job);
+    const started = Date.now();
+    let cancelled = false, child = null, offset = 0, carry = "", verified = false;
+    let stage = "正在检查环境", item = "", last = "";
+    const stages = { "1": "定位 Python", "2": "准备独立环境和依赖", "3": "引擎自检",
+      "4": "检查宿主环境", "5": "复用当前插件", "5.5": "复用当前技能", "6": "准备向量和重排模型" };
+    function log(line) {
+      if (line !== last) sink.append(line + "\n", { channel: "log" });
+      last = line;
+    }
+    // 仅读取阶段、包名和固定完成标志。镜像 URL、令牌、用户目录和原始异常不进入会话。
+    function consume(raw) {
+      const line = raw.trim();
+      const step = /^== (1|2|3|4|5|5\.5|6)\/6\b/.exec(line);
+      const pkg = /^(Collecting|Downloading|Using cached|Requirement already satisfied:)\s+([a-zA-Z0-9][a-zA-Z0-9_.-]{0,100})(?=[\s(<>=!~\[]|$)/.exec(line);
+      const wheel = /^Processing\s+.*[\\/]([a-zA-Z0-9_.]{1,100})-\d[^\s/\\]*\.whl(?:\s|$)/i.exec(line);
+      if (line === "KB_RAG_SETUP_OK") verified = true;
+      if (step || line.startsWith("== 验收")) {
+        stage = step ? stages[step[1]] : "验收临时 PDF 入库、混合检索和重排";
+        item = "";
+        log(stage);
+      } else if (line.startsWith("[加速安装]")) {
+        item = line;
+        log(line);
+      } else if (pkg) {
+        item = ({ Collecting: "解析", Downloading: "下载", "Using cached": "复用缓存",
+          "Requirement already satisfied:": "已安装" })[pkg[1]] + " " + pkg[2].split(/-\d/)[0];
+        log(item);
+      } else if (wheel) {
+        item = "本地依赖 " + wheel[1];
+        log(item);
+      } else if (line.startsWith("Installing collected packages:")) {
+        item = "安装已下载的依赖";
+        log(item);
+      } else if (line.startsWith("Offline model:") || line.startsWith("Bundled model:")) {
+        item = line.endsWith("embed") ? "校验随包向量模型" : "校验随包重排模型";
+        log(item);
+      } else if (line.startsWith("模型通道 ")) {
+        item = line.includes(" cn") ? "镜像下载" : "自动选择下载源";
+        log(item);
+      }
+    }
+    function poll(final) {
+      const stream = child.collected && child.collected.stdout;
+      if (stream) {
+        const read = stream.readFrom(offset);
+        offset = read.nextOffset;
+        const rows = (carry + (read.text || "")).split(/[\r\n]+/);
+        carry = final ? "" : rows.pop().slice(-1024);
+        rows.forEach(consume);
+      }
+      let detail = item;
+      if (stage === stages["6"]) {
+        for (const role of ["rerank", "embed"]) {
+          const p = readJsonQuiet(joinPath(modelProgressDir(), ".kb-rag", "models-" + role + ".progress.json"));
+          if (!p || !(Number(p.updated_at) * 1000 >= started)) continue;
+          const total = Number(p.total_bytes) || SETUP_ROLES[role].hint;
+          detail = (role === "embed" ? "向量" : "重排") + " " + fmtSize(Number(p.bytes) || 0) + "/" + fmtSize(total);
+          break;
+        }
+      }
+      sink.updateProgress(stage + (detail ? " · " + detail : "") + " · 已用 " + elapsedShort(Date.now() - started));
+    }
+    function failure(detail) {
+      bindSetupError(detail, readSetupRecordSnapshot());
+      sink.updateProgress(detail);
+      return { status: cancelled ? "killed" : "failed", detail: detail };
+    }
+    const done = (async function () {
+      try {
+        await depsGate;
+        if (cancelled) return failure("安装已取消，可重试 /kb setup。");
+        for (const d of daemons.values()) {
+          if (d.busy || d.pending > 0) return failure("请等正在运行的入库或检索任务结束，再执行 /kb setup。");
+        }
+        for (const d of daemons.values()) {
+          try { d.handle.terminate(); } catch (e) { /* closed */ }
+        }
+        daemons.clear();
+        const argv = process.platform === "win32"
+          ? ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", joinPath(ENGINE_DIR, "scripts", "install.ps1"), "-FromDsh"]
+          : ["bash", joinPath(ENGINE_DIR, "scripts", "install.sh"), "--from-dsh"];
+        child = subprocess.spawn({ argv: argv, cwd: ENGINE_DIR, graceMs: 5000,
+          stdio: { stdin: "ignore", stdout: { maxBytes: 4 * 1024 * 1024 }, stderr: { maxBytes: 256 * 1024 } } });
+        let exited = null;
+        child.done.then(function (out) { exited = out || { exitCode: -1 }; }, function () { exited = { exitCode: -1 }; });
+        while (!exited) {
+          poll(false);
+          await sleep(1000);
+        }
+        poll(true);
+        if (cancelled) return failure("安装已取消，可重试 /kb setup，复用已有缓存。");
+        if (exited.exitCode !== 0 || !verified) {
+          const summary = readJsonQuiet(joinPath(modelProgressDir(), "logs", "install-summary.json"));
+          const errors = summary && Date.parse(summary.finished_at) >= started - 1000 && Array.isArray(summary.failed)
+            ? summary.failed : [];
+          const error = errors.find(function (e) { return e.tier === "core" || e.tier === "must"; });
+          const reasons = {
+            "加速安装版依赖安装": "请检查 Windows x64 版 Python 3.12、包完整性、PyMuPDF 系依赖联网安装/镜像回退（或 KB_PYMUPDF_WHEEL_DIR）及模型缓存。",
+            "定位 Python": "请检查 DSH 自带的 Python 或安装 Python 3.12。",
+            "模型准备": "模型未就绪，请检查网络和模型缓存。",
+            "Python 依赖": "依赖安装失败，请检查网络及磁盘空间。",
+            "离线检索验收": "临时 PDF 检索未通过，请检查内存和模型文件。",
+          };
+          const hint = error && Object.hasOwn(reasons, error.name) ? reasons[error.name] : stage + "未通过。";
+          return failure(hint + "请查看 kb-rag/logs/install-summary.json，修复后重试 /kb setup。");
+        }
+        pythonPick = null;
+        pythonLogged = false;
+        modelProbes.clear();
+        const python = await resolvePython();
+        const missing = await probeMissing(python);
+        depStatus.missing = missing;
+        if (!Array.isArray(missing) || missing.length || !["python.txt", "env"].includes(pythonPick && pythonPick.source)) {
+          return failure("DSH 无法使用已安装的 Python，请检查 KB_PYTHON 和 python.txt 后重试 /kb setup。");
+        }
+        if (pythonPick.source === "env" && python !== readFileSync(joinPath(modelProgressDir(), "python.txt"), "utf-8").trim()) {
+          return failure("KB_PYTHON 覆盖了刚通过验收的环境。请取消该变量并重启 DSH，再运行 /kb setup。");
+        }
+        clearSetupError();
+        const message = "临时 PDF 入库、混合检索和重排已通过。现在可以导入第一篇 PDF，无需再次重启 DSH。";
+        sink.updateProgress("✓ " + message);
+        return { status: "completed", detail: message };
+      } catch (e) {
+        return failure(stage + "失败。请检查安装脚本和宿主运行权限，再执行 /kb setup。");
+      } finally {
+        if (activeSetup === state) activeSetup = null;
+      }
+    })();
+    return { done: done, readOutput: sink.readOutput, cancel() {
+      cancelled = true;
+      try { if (child) child.terminate(); } catch (e) { /* closed */ }
+    } };
+  }
+
   // ── 后台任务：模型下载 ──────────────────────────────────────────────────────
   // 一个 job 覆盖一个角色的下载：子进程跑 `kb_engine.py models_download`，
   // 这里每 500 ms 读一次进度 JSON，把百分比推给会话头部那一行。
   function startModelDownloadJob(roles, exec, kbRoot) {
     const jobs = jobsService();
     if (jobs === null || (jobOwnerId(exec) === undefined && jobOwnerAgent(exec) === undefined)) return null;
+    // 跨会话互斥：完整安装 / 任意模型准备任务进行中，都不再起第二个写共享模型缓存的任务。
+    if (activeSetup) return null;
+    if (activeModelJob) return activeModelJob.rootKey === normRoot(kbRootPath(kbRoot, exec)) ? activeModelJob.id : null;
     const want = (Array.isArray(roles) ? roles : [roles]).filter(function (r) { return SETUP_ROLES[r] !== undefined; });
     if (want.length === 0) return null;
     const totalBytes = want.reduce(function (n, r) { return n + SETUP_ROLES[r].hint; }, 0);
@@ -1223,22 +1525,29 @@ function apply(ctx) {
       ? { callId: exec.callId, rootCallId: exec.rootCallId }
       : undefined;
     const cwd = workspaceOf(exec);
+    // 修复启动时绑定当时的 pending 快照；之后任何外部写入都会使它失效。
+    const pendingIdentity = pendingSnapshotIdentity(readSetupRecordSnapshot());
+    const state = { id: "", rootKey: normRoot(payload.kb_root), roles: want.slice(), pendingIdentity };
+    activeModelJob = state;
     try {
-      return startJobCompat(jobs, {
+      const id = startJobCompat(jobs, {
         kind: "kb-setup",
         label: label,
         toolCall: toolCall,
         outputLimitBytes: 8192,
-        run(job) { return runModelDownloadJob(job, payload, want, kbRoot, cwd); },
+        run(job) { return runModelDownloadJob(job, payload, want, kbRoot, cwd, exec, state); },
       }, exec);
+      state.id = id;
+      return id;
     } catch (e) {
       // preset 没挂 jobs 控制器 / 并发到上限 / 两套 owner 形态都不认：退回老路径（引擎自己下，只是没有进度）
+      if (activeModelJob === state) activeModelJob = null;
       console.error("[kb-rag] 后台下载任务未能启动:", String(e && e.message || e));
       return null;
     }
   }
 
-  function runModelDownloadJob(job, payload, roles, kbRoot, cwd) {
+  function runModelDownloadJob(job, payload, roles, kbRoot, cwd, exec, state) {
     const sink = jobSink(job);
     const started = Date.now();
     let child = null;
@@ -1248,6 +1557,8 @@ function apply(ctx) {
     const progressPaths = roles.map(function (r) {
       return joinPath(payload.progress_dir, "models-" + r + ".progress.json");
     });
+    const VERIFY_OK = "PDF + embeddings + hybrid search + reranking OK";
+    const repairPending = state.pendingIdentity || "";
 
     function snapshot() {
       let bytes = 0;
@@ -1268,6 +1579,39 @@ function apply(ctx) {
       return { bytes: bytes, total: total, pct: pct, rows: rows };
     }
 
+    // 过期任务只更新自己的任务结果/进度；全局错误仅在状态文件仍是本轮 pending 时绑定写入。
+    function rememberRepairFailure(message) {
+      if (!repairPending) return false;
+      const fresh = readSetupRecordSnapshot();
+      if (!samePendingSnapshot(fresh, repairPending)) return false;
+      bindSetupError(message, fresh);
+      return true;
+    }
+
+    function staleRepairOutcome() {
+      sink.updateProgress("✗ 首次准备验收结果已过期 · 未写入状态");
+      return {
+        status: "failed", stale: true,
+        detail: "首次准备验收结果已过期，未覆盖当前准备状态；以最新状态文件为准。",
+      };
+    }
+
+    function repairCancelledOutcome() {
+      rememberRepairFailure("首次准备验收已取消，模型已下载但仍待验收；请重试 /kb setup。");
+      sink.updateProgress("✗ 首次准备验收已取消 · 未写入新状态");
+      return { status: "killed", detail: cancelReason + "；当前准备状态以最新状态文件为准。" };
+    }
+
+    function verificationReason(stdout, stderr) {
+      const rows = (String(stderr || "") + "\n" + String(stdout || ""))
+        .split(/\r?\n/).map(function (s) { return s.trim(); }).filter(function (s) {
+          return s.length > 0 && !/^\[kb-rag\]|FutureWarning|warnings\.warn|^Checking (PDF|hybrid)/i.test(s);
+        });
+      const failed = rows.find(function (s) { return /^Verification failed:/i.test(s); });
+      const picked = failed || rows[rows.length - 1] || "";
+      return picked.replace(/^Verification failed:\s*/i, "").slice(0, 220);
+    }
+
     const done = (async function () {
       let python = "python";
       try { python = await resolvePython(); } catch (e) { /* 落到裸名，与守护进程同处理 */ }
@@ -1283,6 +1627,7 @@ function apply(ctx) {
           graceMs: 5000,
         });
       } catch (e) {
+        rememberRepairFailure("模型下载未能启动，首次准备仍待验收；请重试 /kb setup。");
         return { status: "failed", detail: "下载进程启动失败：" + String(e && e.message || e) };
       }
       let exited = null;
@@ -1327,34 +1672,173 @@ function apply(ctx) {
         try { parsed = JSON.parse(lines[i]); } catch (e) { parsed = null; }
       }
       if (cancelled) {
-        return { status: "killed", detail: cancelReason + "（已下载的部分保留，下次续传）" };
+        rememberRepairFailure("模型修复已取消，首次准备仍待验收；请重试 /kb setup。");
+        return { status: "killed", detail: cancelReason + "（已下载的部分保留，首次准备仍待验收；可重试 /kb setup）" };
       }
-      if (parsed !== null && parsed.ok === true) {
-        invalidateProbe(kbRoot);
-        const summary = roles.map(function (r) {
-          const one = parsed.roles ? parsed.roles[r] : null;
-          return modelNameOf(r) + " " + (one && one.ready ? "就绪" : "未完成");
-        }).join(" · ");
-        sink.updateProgress("✓ 100% · 就绪");
+      const downloadOk = !!(exited && exited.exitCode === 0 && parsed && parsed.ok === true && parsed.roles
+        && roles.every(function (r) { return parsed.roles[r] && parsed.roles[r].ready === true; }));
+      if (!downloadOk) {
+        const reason = (parsed !== null && parsed.error)
+          ? String(parsed.error)
+          : (function () {
+            const rows = parsed !== null && parsed.roles ? parsed.roles : {};
+            const first = Object.keys(rows).map(function (k) { return rows[k].error; }).filter(Boolean)[0];
+            return first ? String(first) : "下载失败（未拿到结果）";
+          })();
+        rememberRepairFailure("模型下载未完成，首次准备仍待验收：" + reason.slice(0, 160) + "；请重试 /kb setup。");
         return {
-          status: "completed",
-          detail: summary + " · 用时 " + elapsedShort(Date.now() - started),
-          result: JSON.stringify({ ok: true, roles: parsed.roles || {} }),
+          status: "failed",
+          detail: reason.slice(0, 240)
+            + " · 网络中断可重试 /kb setup；直连一直失败就设 HF_ENDPOINT=https://hf-mirror.com 再试",
         };
       }
-      const reason = (parsed !== null && parsed.error)
-        ? String(parsed.error)
-        : (function () {
-          const rows = parsed !== null && parsed.roles ? parsed.roles : {};
-          const first = Object.keys(rows).map(function (k) { return rows[k].error; }).filter(Boolean)[0];
-          return first ? String(first) : "下载失败（未拿到结果）";
-        })();
-      return {
-        status: "failed",
-        detail: reason.slice(0, 240)
-          + " · 网络中断可重试 /kb setup；直连一直失败就设 HF_ENDPOINT=https://hf-mirror.com 再试",
+      invalidateProbe(kbRoot);
+      const summary = roles.map(function (r) {
+        const one = parsed.roles ? parsed.roles[r] : null;
+        return modelNameOf(r) + " " + (one && one.ready ? "就绪" : "未完成");
+      }).join(" · ");
+
+      // 普通后台模型下载 / 启动时并非 pending：保持原有普通下载语义。
+      if (!repairPending) {
+        sink.updateProgress("✓ 100% · 模型已下载");
+        return {
+          status: "completed",
+          detail: "模型已下载：" + summary + " · 用时 " + elapsedShort(Date.now() - started),
+          result: JSON.stringify({ ok: true, downloaded: true, roles: parsed.roles || {} }),
+        };
+      }
+
+      // 下载也经过异步等待：探测前再次确认仍是本轮绑定那条 pending。
+      if (activeModelJob !== state) return staleRepairOutcome();
+      const beforeProbe = readSetupRecordSnapshot();
+      if (!samePendingSnapshot(beforeProbe, repairPending)) return staleRepairOutcome();
+
+      // 首次安装仍 pending：模型文件就绪只是下载成功，必须再看两个角色是否齐全。
+      let all = null;
+      try { all = await probeModels(kbRoot, exec, true); } catch (e) { all = null; }
+      // 异步探测之后、启动验收/写任何状态之前重新读取；其他进程写过的新状态优先。
+      if (activeModelJob !== state) return staleRepairOutcome();
+      if (cancelled) return repairCancelledOutcome();
+      const afterProbe = readSetupRecordSnapshot();
+      if (!samePendingSnapshot(afterProbe, repairPending)) return staleRepairOutcome();
+      const roleReady = function (r) {
+        return !!(all && all.roles && all.roles[r] && all.roles[r].ready === true);
       };
-    })();
+      const missing = ["embed", "rerank"].filter(function (r) { return !roleReady(r); });
+      if (missing.length > 0) {
+        const msg = "模型已下载（" + summary + "），首次准备仍待验收：缺少 "
+          + missing.map(modelNameOf).join("、") + "；请继续 /kb setup " + missing[0] + " 或 /kb setup。";
+        bindSetupError(msg, afterProbe);
+        sink.updateProgress("✓ 模型已下载 · 首次准备仍待验收（缺少 " + missing.join("、") + "）");
+        return {
+          status: "completed",
+          detail: msg + " · 用时 " + elapsedShort(Date.now() - started),
+          result: JSON.stringify({ ok: true, downloaded: true, verified: false, missing: missing }),
+        };
+      }
+
+      // 两模型均就绪：自动用同一个解释器/环境跑包内真实离线验收（绝不带 --cache）。
+      state.phase = "verifying";
+      state.verifying = true;
+      sink.updateProgress("模型已下载 · 首次准备验收中：临时 PDF 入库、混合检索和重排");
+      sink.append("▸ 模型已下载；继续运行 scripts/lib/verify_install.py 验收（无 --cache）\n", { channel: "log" });
+      const verifyScript = joinPath(ENGINE_DIR, "scripts", "lib", "verify_install.py");
+      let vchild = null;
+      try {
+        vchild = subprocess.spawn({
+          argv: [python, "-B", verifyScript],
+          cwd: cwd,
+          stdio: {
+            stdin: "ignore",
+            stdout: { maxBytes: 1024 * 1024 },
+            stderr: { maxBytes: 256 * 1024 },
+          },
+          graceMs: 5000,
+        });
+        child = vchild;
+      } catch (e) {
+        state.verifying = false;
+        const msg = "模型已下载，但首次准备验收无法启动：" + String(e && e.message || e).slice(0, 120)
+          + "；请重试 /kb setup。";
+        rememberRepairFailure(msg);
+        sink.updateProgress("✗ 模型已下载 · 首次准备验收无法启动");
+        return { status: "failed", detail: msg };
+      }
+      let vExited = null;
+      vchild.done.then(function (out) { vExited = out || { exitCode: -1 }; },
+        function () { vExited = { exitCode: -1 }; });
+      const verifyStarted = Date.now();
+      const configuredTimeout = Number(process.env.KB_RAG_VERIFY_TIMEOUT_MS);
+      const verifyTimeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0
+        ? configuredTimeout : 300000;
+      let verifyTimedOut = false;
+      while (vExited === null) {
+        if (cancelled) {
+          try { vchild.terminate(); } catch (e) { /* ignore */ }
+          break;
+        }
+        if (Date.now() - verifyStarted > verifyTimeoutMs) {
+          verifyTimedOut = true;
+          try { vchild.terminate(); } catch (e) { /* ignore */ }
+          break;
+        }
+        await sleep(100);
+      }
+      try { if (typeof vchild.wait === "function") await vchild.wait(5000); } catch (e) { /* ignore */ }
+      state.verifying = false;
+      if (cancelled) return repairCancelledOutcome();
+      if (activeModelJob !== state) return staleRepairOutcome();
+      if (verifyTimedOut) {
+        const msg = "模型已下载，但首次准备验收超时，仍待验收；请重试 /kb setup。";
+        rememberRepairFailure(msg);
+        sink.updateProgress("✗ 模型已下载 · 首次准备验收超时");
+        return { status: "failed", detail: msg };
+      }
+      const vout = readCollected(vchild);
+      const vstdout = String(vout.stdout || "");
+      const vstderr = String(vout.stderr || "");
+      const verified = !!(vExited && vExited.exitCode === 0 && vstdout.includes(VERIFY_OK));
+      if (!verified) {
+        let why = verificationReason(vstdout, vstderr);
+        if (vExited && vExited.exitCode === 0) {
+          why = "脚本成功输出缺失（退出码 0 不代表验收通过）";
+        } else if (!why || why.includes(VERIFY_OK)) {
+          why = "脚本退出码 " + (vExited ? vExited.exitCode : "?");
+        }
+        const msg = "模型已下载，但首次准备验收失败：" + why.slice(0, 180) + "；请重试 /kb setup。";
+        // 只有本轮 pending 仍是当前记录时才更新全局错误；过期任务不遮挡新状态。
+        rememberRepairFailure(msg);
+        sink.updateProgress("✗ 模型已下载 · 首次准备验收失败");
+        sink.append("▸ 验收脚本退出码 " + (vExited ? vExited.exitCode : "?") + " · " + why.slice(0, 200) + "\n",
+          { channel: "log" });
+        return { status: "failed", detail: msg.slice(0, 520) };
+      }
+      // 只允许本轮任务、未取消，且 rename 前最后一次重读仍是同一条 pending 时晋级。
+      if (activeModelJob !== state) return staleRepairOutcome();
+      if (cancelled) return repairCancelledOutcome();
+      const promoted = promotePendingSetup(
+        { status: "verified", at: Date.now(), source: "model-repair" }, repairPending);
+      if (promoted === "stale") return staleRepairOutcome();
+      if (promoted !== "saved") {
+        const msg = "模型已下载且首次准备验收已通过，但保存准备状态失败；请重试 /kb setup 完成保存。";
+        rememberRepairFailure(msg);
+        sink.updateProgress("✗ 验收已通过但状态保存失败 · 仍待保存");
+        return { status: "failed", detail: msg };
+      }
+      clearSetupError();
+      invalidateProbe(kbRoot);
+      const message = "模型已下载，首次准备已通过 PDF 入库、混合检索和重排验收。现在可以入库。";
+      sink.updateProgress("✓ 100% · 首次准备已通过验收");
+      return {
+        status: "completed",
+        detail: message + " · 用时 " + elapsedShort(Date.now() - started),
+        result: JSON.stringify({ ok: true, downloaded: true, verified: true,
+          source: "model-repair", roles: parsed.roles || {} }),
+      };
+    })().finally(function () {
+      state.verifying = false;
+      if (activeModelJob === state) activeModelJob = null;
+    });
 
     return {
       cancel(reason) {
@@ -1592,7 +2076,8 @@ function apply(ctx) {
     if (embed.ready !== true) {
       out.mode = "keyword";                      // 向量路要 embed；缺模型就只能走 BM25
       out.degraded = true;
-      const running = ensureModelDownload(exec, kbRoot, ["embed"]);
+      const running = stateOf(exec).setupDeferred || rerank.ready !== true
+        ? null : ensureModelDownload(exec, kbRoot, ["embed"]);
       out.jobId = running === null ? null : String(running);
       out.notice.push("**首次准备** · " + describeModel(embed) + " 未下载 → 本次按纯关键词检索返回（不阻塞）。"
         + (out.jobId
@@ -1628,44 +2113,50 @@ function apply(ctx) {
     return lines.filter(function (s) { return typeof s === "string" && s.length > 0; });
   }
 
-  // 首次准备门（入库侧）：缺 embed 就别让引擎在构造函数里静默下 95 MB。
-  // 交互式会先问一次（15 s，超时按"现在下载"），再决定是起任务还是让用户稍后。
+  // 按实际安装状态拦截入库，缺模型时只补齐缺失角色。
   async function ingestSetupGate(exec, kbRoot) {
+    await depsGate;
+    const block = setupBlock(true);
+    if (block) return { probe: null, blocked: { setup_required: true, deferred: !activeSetup,
+      started: !!activeSetup, job_id: activeSetup ? activeSetup.id : undefined, note: block } };
     const probe = await probeModels(kbRoot, exec);
-    if (probe === null || probe.roles === undefined) return null;
-    const embed = probe.roles.embed || {};
-    if (embed.ready === true) return { probe: probe, blocked: null };
+    if (!probe || !probe.roles || !probe.roles.embed || !probe.roles.rerank) {
+      return { probe: null, blocked: { setup_required: true, deferred: true,
+        note: "暂时无法确认两个模型的状态。请运行 /kb setup 验收后再入库。" } };
+    }
+    const missing = ["embed", "rerank"].filter(function (r) { return probe.roles[r].ready !== true; });
+    if (missing.length === 0) return { probe: probe, blocked: null };
+    const label = missing.map(function (r) { return describeModel(probe.roles[r]); }).join(" + ");
     const running = findSessionJob("kb-setup", exec);
     if (running !== null) {
       return {
         probe: probe,
         blocked: {
           setup_required: true, started: true, job_id: String(running.id),
-          note: "首次准备进行中：" + describeModel(embed) + " 正在后台下载（进度见会话头部「后台任务」面板）。"
-            + "下载完成后重试 kb_ingest；也可以先 job_output(job_id=\"" + running.id + "\", wait=true) 在这里等。",
+          note: "首次准备进行中：" + label + " 正在后台下载（进度见会话头部「后台任务」面板）。"
+            + "下载完成后重试本次入库；也可以先 job_output(job_id=\"" + running.id + "\", wait=true) 在这里等。",
         },
       };
     }
-    const choice = await askSetupOnce(exec, embed);
+    const choice = await askSetupOnce(exec, label, missing);
     if (choice === "later") {
       return {
         probe: probe,
         blocked: {
           setup_required: true, deferred: true,
-          note: "用户选择稍后下载模型：本次未入库（库里已有文本仍可用关键词检索）。"
-            + "想现在开始可调 `/kb setup`，或下一次入库时再选。",
+          note: "本次未下载模型，未写入文献库。"
+            + "想现在开始可调 `/kb setup`。",
         },
       };
     }
-    const jobId = startModelDownloadJob(["embed"], exec, kbRoot);
+    const jobId = startModelDownloadJob(missing, exec, kbRoot);
     if (jobId === null) {
       return {
         probe: probe,
         blocked: {
           setup_required: true, deferred: true, fallback: true,
-          note: "首次入库需要 " + describeModel(embed) + "，但当前会话没有可用的后台任务通道"
-            + "（agent preset 未挂载 jobs）。下一步直接重试 kb_ingest 会由引擎自行下载，"
-            + "期间会话没有输出（数分钟），下载完成后可继续。",
+          note: "首次入库需要 " + label + "，但当前会话没有可用的后台任务通道"
+            + "。请运行随包的安装脚本，完成后重启 DSH。",
         },
       };
     }
@@ -1673,29 +2164,27 @@ function apply(ctx) {
       probe: probe,
       blocked: {
         setup_required: true, started: true, job_id: String(jobId),
-        note: "首次使用：已在后台开始下载 " + describeModel(embed) + "。"
+        note: "首次使用：已在后台开始下载 " + label + "。"
           + "进度显示在会话头部「后台任务」面板（展开可看逐阶段明细），也可以"
           + " job_output(job_id=\"" + jobId + "\", wait=true) 直接在这里等；"
-          + "下载完成后重试 kb_ingest 即可入库。",
+          + "下载完成后请重试入库。",
       },
     };
   }
 
-  // 问一次（每会话：同一模型只问一次）。问不到/超时按"现在下载"——用户既然在入库，
-  // 就是要库能用；95 MB 的代价远小于"卡住几分钟没有任何反馈"。
-  async function askSetupOnce(exec, entry) {
+  // 下载量最多约 1.2 GB。明确推迟过的会话不重复弹窗，用户可主动 /kb setup。
+  async function askSetupOnce(exec, label, missing) {
     const st = stateOf(exec);
-    if (st.setupAsked === true) return "download";
-    st.setupAsked = true;
+    if (st.setupDeferred) return "later";
     const uq = userQuestionsNow();
-    if (uq === undefined) return "download";
+    if (!uq) return missing.includes("rerank") ? "later" : "download";
     const request = {
       questions: [{
         id: "kb-setup",
         header: "首次准备",
-        question: "入库前需要先下载 " + describeModel(entry) + "（本地嵌入模型，一次性）。现在后台下载吗？",
+        question: "入库前需要先下载 " + label + "。现在后台下载吗？",
         options: [
-          { label: "现在下载（推荐）", description: "约 95 MB，1–3 分钟；进度显示在会话头部任务面板，下载期间不影响聊天" },
+          { label: "现在下载（推荐）", description: "只下载缺失的模型，进度显示在会话头部任务面板" },
           { label: "先不下载", description: "本次不入库；库里已有文本仍可用关键词检索" },
         ],
       }],
@@ -1703,18 +2192,19 @@ function apply(ctx) {
     if (exec && exec.agent !== undefined) request.agent = exec.agent;
     if (exec && exec.signal !== undefined) request.signal = exec.signal;
     const pending = { pending: true };
-    const asked = (exec && exec.callId !== undefined && typeof uq.askTimed === "function")
-      ? uq.askTimed(request, exec.callId, 15000)
-      : Promise.race([uq.ask(request), ctx.timeout(15000).then(function () { return pending; })]);
     try {
+      const asked = (exec && exec.callId !== undefined && typeof uq.askTimed === "function")
+        ? uq.askTimed(request, exec.callId, 15000)
+        : Promise.race([uq.ask(request), ctx.timeout(15000).then(function () { return pending; })]);
       const answer = await asked;
-      if (answer === null || answer === undefined || answer.pending === true) return "download";
+      if (!answer || answer.pending === true) { st.setupDeferred = true; return "later"; }
       const picked = answer.answers && answer.answers[0] && answer.answers[0].selected && answer.answers[0].selected[0];
-      if (typeof picked === "string" && picked.indexOf("先不下载") === 0) return "later";
-      return "download";
+      if (typeof picked === "string" && picked.indexOf("现在下载") === 0) return "download";
+      st.setupDeferred = true;
+      return "later";
     } catch (e) {
       console.error("[kb-rag] setup question failed:", String(e && e.message || e));
-      return "download";
+      return "later";
     }
   }
 
@@ -1753,7 +2243,7 @@ function apply(ctx) {
   };
 
   const DEP_PROBE_CODE = "import importlib.util, json; print(json.dumps([p for m, p in "
-    + "(('fitz','pymupdf'),('faiss','faiss-cpu'),('sentence_transformers','sentence-transformers'),('torch','torch'))"
+    + "(('fitz','pymupdf'),('faiss','faiss-cpu'),('sentence_transformers','sentence-transformers'),('torch','torch'),('numpy','numpy'),('PIL','Pillow'))"
     + " if importlib.util.find_spec(m) is None]))";
 
   function readCollected(handle) {
@@ -1793,7 +2283,7 @@ function apply(ctx) {
     const missing = await probeMissing(python);
     depStatus.probed = true;
     if (missing === null) {
-      console.error("[kb-rag] dependency probe inconclusive; proceeding without gate");
+      console.error("[kb-rag] dependency probe inconclusive; use /kb setup");
       return;
     }
     depStatus.missing = missing;
@@ -1830,19 +2320,218 @@ function apply(ctx) {
       return;
     }
     const still = await probeMissing(python);
-    depStatus.missing = Array.isArray(still) ? still : [];
+    depStatus.missing = Array.isArray(still) ? still : missing;
     if (depStatus.missing.length === 0) console.log("[kb-rag] auto pip install OK — dependencies ready");
     else console.error("[kb-rag] still missing after install: " + depStatus.missing.join(", ") + " — manual: " + installCmd);
   }
 
   ensurePythonDeps().catch(function (e) {
+    depStatus.probed = true;
     console.error("[kb-rag] dependency check error:", String(e));
   }).then(function () {
     if (depsGateResolve !== null) depsGateResolve();
   });
 
 
-  const kbRootOf = (args, exec) => typeof args.kb_root === "string" && args.kb_root.length > 0 ? args.kb_root : workspaceOf(exec) + "/.kb";
+  // ── 共享数据根：自动选盘和首次初始化只由 Python 引擎负责 ─────────────────────
+  // 顺序：单次 kb_root > KB_RAG_ROOT > config.kb_root > <config.data_root>/kb > 推荐默认。
+  // Node 不再用 statfs 猜盘类型。状态查询只读已有配置或调用 root show；
+  // 普通工具需要首次初始化时调用 root ensure，失败则提示重试，不静默起第二个库。
+  const ROOT_CONFIG_VERSION = 1;
+
+  function kbHomeExpand(raw) {
+    const s = String(raw === undefined || raw === null ? "" : raw).trim();
+    if (!s) return "";
+    if (s === "~") return os.homedir();
+    if (s.startsWith("~/") || s.startsWith("~\\")) return joinPath(os.homedir(), s.slice(2));
+    return s;
+  }
+
+  function kbHomeResolve(raw, baseDir) {
+    const s = kbHomeExpand(raw);
+    if (!s) return "";
+    return resolvePath(baseDir || process.cwd(), s);
+  }
+
+  function rootConfigPath() {
+    let override = "";
+    try { override = String(process.env.KB_RAG_CONFIG || "").trim(); } catch (e) { override = ""; }
+    if (override) return kbHomeResolve(override, process.cwd());
+    if (process.platform === "win32") {
+      const base = process.env.LOCALAPPDATA || joinPath(os.homedir(), "AppData", "Local");
+      return joinPath(base, "kb-rag", "config.json");
+    }
+    const xdg = String(process.env.XDG_CONFIG_HOME || "").trim();
+    const base = xdg ? kbHomeResolve(xdg, process.cwd()) : joinPath(os.homedir(), ".config");
+    return joinPath(base, "kb-rag", "config.json");
+  }
+
+  function readRootConfig() {
+    const cfgPath = rootConfigPath();
+    if (!existsSync(cfgPath)) return { cfg: {}, exists: false, error: "" };
+    try {
+      const text = String(readFileSync(cfgPath, "utf-8")).replace(/^\uFEFF/, "");
+      const raw = JSON.parse(text);
+      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error("top-level JSON must be an object");
+      const ver = raw.version === undefined ? ROOT_CONFIG_VERSION : raw.version;
+      if (ver !== ROOT_CONFIG_VERSION) throw new Error("unsupported version " + JSON.stringify(ver));
+      return { cfg: raw, exists: true, error: "" };
+    } catch (e) {
+      return { cfg: {}, exists: true, error: String(e && e.message || e).slice(0, 200) };
+    }
+  }
+
+  async function runRootCommand(action, payload, exec) {
+    let python = "python";
+    try { python = await resolvePython(exec); } catch (e) { python = "python"; }
+    let handle = null;
+    try {
+      handle = subprocess.spawn({
+        argv: [python, ENGINE_PATH, "root", String(action), JSON.stringify(payload || {}), ENGINE_ORIGIN_ARG],
+        cwd: workspaceOf(exec || {}),
+        stdio: {
+          stdin: "ignore",
+          stdout: { maxBytes: 1024 * 1024 },
+          stderr: { maxBytes: 256 * 1024 },
+        },
+        graceMs: 3000,
+      });
+    } catch (e) {
+      return { ok: false, unavailable: true,
+        error: "无法启动 Python 引擎：" + String(e && e.message || e).slice(0, 200) };
+    }
+    let out = null;
+    try { out = await handle.done; } catch (e) { out = { exitCode: 1 }; }
+    const collected = readCollected(handle);
+    let resp = null;
+    for (const line of String(collected.stdout || "").split(/\r?\n/)) {
+      const t = line.trim();
+      if (t.length === 0 || t[0] !== "{") continue;
+      try { resp = JSON.parse(t); } catch (e) { /* skip non-protocol line */ }
+    }
+    if (resp === null || typeof resp !== "object") {
+      const tail = String(collected.stderr || "").trim().slice(-180);
+      return { ok: false, unavailable: true,
+        error: "Python 引擎未返回数据根状态（退出码 " + String(out && out.exitCode) + "）"
+          + (tail ? "：" + tail : "") };
+    }
+    if (resp.ok !== true) return Object.assign({}, resp, { ok: false });
+    return resp;
+  }
+
+  function rootFields(raw) {
+    return {
+      ok: raw.ok !== false,
+      configPath: String(raw.config_path || rootConfigPath()),
+      configExists: raw.config_exists === true,
+      configError: String(raw.config_error || ""),
+      dataRoot: String(raw.data_root || ""),
+      dataRootSource: String(raw.data_root_source || ""),
+      kbRoot: String(raw.kb_root || ""),
+      kbRootSource: String(raw.kb_root_source || ""),
+      hfHubCache: String(raw.hf_hub_cache || ""),
+      hfHubCacheSource: String(raw.hf_hub_cache_source || ""),
+      recommendedDataRoot: raw.recommended_data_root ? String(raw.recommended_data_root) : "",
+      warnings: Array.isArray(raw.warnings) ? raw.warnings.map(String) : [],
+      created: raw.created === true,
+    };
+  }
+
+  // 已有完整配置时的纯本地只读解析；缺字段才回退引擎，避免每次调用都起子进程或扫盘。
+  function settingsFromExistingConfig(loaded, exec) {
+    if (!loaded || !loaded.exists || loaded.error) return null;
+    const cfg = loaded.cfg || {};
+    const cfgPath = rootConfigPath();
+    const cfgDir = dirnamePath(cfgPath);
+    let dataRootCfg = "";
+    let kbRoot = "", kbRootSource = "";
+    let envRoot = "";
+    try { envRoot = String(process.env.KB_RAG_ROOT || "").trim(); } catch (e) { envRoot = ""; }
+    if (envRoot) {
+      kbRoot = kbHomeResolve(envRoot, workspaceOf(exec || {}));
+      kbRootSource = "env:KB_RAG_ROOT";
+    } else if (typeof cfg.kb_root === "string" && cfg.kb_root.trim()) {
+      kbRoot = kbHomeResolve(cfg.kb_root, cfgDir);
+      kbRootSource = "config:kb_root";
+    }
+    if (typeof cfg.data_root === "string" && cfg.data_root.trim()) {
+      dataRootCfg = kbHomeResolve(cfg.data_root, cfgDir);
+      if (!kbRoot) { kbRoot = joinPath(dataRootCfg, "kb"); kbRootSource = "config:data_root"; }
+    }
+    // 配置缺少 data_root/hf 推导字段时不猜，回退只读 root show 由引擎补齐推荐值。
+    if (!kbRoot || !dataRootCfg) return null;
+    let hf = "", hfSource = "";
+    const envHub = String(process.env.HF_HUB_CACHE || "").trim();
+    const envHub2 = String(process.env.HUGGINGFACE_HUB_CACHE || "").trim();
+    const envHome = String(process.env.HF_HOME || "").trim();
+    if (envHub) { hf = kbHomeResolve(envHub, process.cwd()); hfSource = "env:HF_HUB_CACHE"; }
+    else if (envHub2) { hf = kbHomeResolve(envHub2, process.cwd()); hfSource = "env:HUGGINGFACE_HUB_CACHE"; }
+    else if (envHome) { hf = joinPath(kbHomeResolve(envHome, process.cwd()), "hub"); hfSource = "env:HF_HOME"; }
+    else if (typeof cfg.hf_hub_cache === "string" && cfg.hf_hub_cache.trim()) {
+      hf = kbHomeResolve(cfg.hf_hub_cache, cfgDir); hfSource = "config:hf_hub_cache";
+    } else {
+      hf = joinPath(dataRootCfg, "models", "huggingface", "hub"); hfSource = "config:data_root";
+    }
+    const dataRoot = dataRootCfg;
+    return {
+      ok: true, configPath: cfgPath, configExists: true, configError: "",
+      dataRoot: dataRoot, dataRootSource: dataRootCfg ? "config:data_root" : "",
+      kbRoot: kbRoot, kbRootSource: kbRootSource,
+      hfHubCache: hf, hfHubCacheSource: hfSource,
+      recommendedDataRoot: "", warnings: [], created: false,
+    };
+  }
+
+  async function rootStatusInfo(exec) {
+    const cfgPath = rootConfigPath();
+    const loaded = readRootConfig();
+    if (loaded.exists && loaded.error) {
+      const warning = "配置文件无法解析，未覆盖：" + loaded.error;
+      return { ok: false, configPath: cfgPath, configExists: true, configError: loaded.error,
+        dataRoot: "", kbRoot: "", hfHubCache: "", warnings: [warning], error: warning };
+    }
+    if (loaded.exists) {
+      const local = settingsFromExistingConfig(loaded, exec);
+      if (local) return local;
+    }
+    const raw = await runRootCommand("show", {}, exec);
+    if (!raw.ok) {
+      return { ok: false, unavailable: true, configPath: cfgPath, configExists: false,
+        dataRoot: "", kbRoot: "", hfHubCache: "", warnings: [],
+        error: "尚未初始化，请执行 /kb setup" };
+    }
+    return rootFields(raw);
+  }
+
+  function rootInitFailure(detail) {
+    return new Error("共享数据根初始化失败：" + String(detail || "未知错误").slice(0, 260)
+      + "。请执行 /kb setup 完成初始化后重试。");
+  }
+
+  async function resolveKbRootPreference(explicit, exec) {
+    const raw = typeof explicit === "string" ? explicit.trim() : "";
+    if (raw) return kbHomeResolve(raw, workspaceOf(exec));
+    const env = String(process.env.KB_RAG_ROOT || "").trim();
+    if (env) return kbHomeResolve(env, workspaceOf(exec));
+    const cfgPath = rootConfigPath();
+    const loaded = readRootConfig();
+    if (loaded.exists && loaded.error) {
+      throw new Error("共享配置文件无法解析，未覆盖原文件：" + loaded.error
+        + "。请修复 " + cfgPath + " 后重试，或执行 /kb setup。");
+    }
+    if (loaded.exists) {
+      const local = settingsFromExistingConfig(loaded, exec);
+      if (local && local.kbRoot) return local.kbRoot;
+    }
+    // 无配置或配置缺少可推导字段：由引擎 root ensure 做唯一首次初始化。
+    const rawInfo = await runRootCommand("ensure", {}, exec);
+    if (!rawInfo.ok) throw rootInitFailure(rawInfo.error);
+    const info = rootFields(rawInfo);
+    if (!info.kbRoot) throw rootInitFailure("引擎未返回 kb_root");
+    return info.kbRoot;
+  }
+
+  const kbRootOf = async (args, exec) => resolveKbRootPreference(args && args.kb_root, exec);
 
   // 宿主对 output.schema = {type:"json"} 做无损序列化；对象里带 undefined 值会导致
   // 整个工具调用失败（"value is not lossless JSON"）。这里递归剔除 undefined，
@@ -3244,12 +3933,12 @@ function apply(ctx) {
   function registerAllTools() {
   reg(tool({
     name: "kb_ingest",
-    description: "把本地文档（PDF/TXT/MD/DOCX）导入 DSH 知识库并建立索引（轻量 RAG 工作流的入库步骤）。支持单个文件或目录（递归扫描并只处理 PDF/TXT/MD/DOCX）；按章节切分并抽取元数据（标题/作者/年份/DOI）；同时用本地 bge-small 模型生成向量（数据持久化在工作区/.kb）。已入库且内容未变的文件自动跳过；同一内容（sha256 相同）在其他路径已入库时标记为 duplicate 跳过（增量）。paths 用工作区内的相对路径或绝对路径。**省略 paths 时入默认收件箱 <DSH_HOME>/kb-rag/inbox**（Windows 通常是 C:\\Users\\<你>\\.dsh\\kb-rag\\inbox）：交互式会话会先问一次（默认收件箱 / 当前工作区 / 先不入库），问不了（MCP、TUI、超时）就直接用默认收件箱；收件箱为空时明确报错并给出该路径，不会假装入库成功。入库后用 kb_search 检索、kb_rag 问答、kb_stats 看统计。重复调用安全。metadata_only=true 只刷新元数据（秒级，不重切块/不重嵌入，适合引擎升级后让老库的标题/作者/DOI 生效）；rebuild=true 原地重灌库内全部已入库文档（不会因传目录而重复入库）；大批量会自动转后台并返回 job_id，用 kb_status 轮询。入库 PDF 时会顺带把插图裁下来存到 <库根>/figures/（KB_FIGURES_INGEST=0 可关；老库用 kb_figures 补）。budget_s：本批总墙钟上限（秒，0=不限）；超预算会把剩余条目跳过并记录，可用 KB_BATCH_BUDGET_S 设默认。",
+    description: "把本地文档（PDF/TXT/MD/DOCX）导入 DSH 知识库并建立索引（轻量 RAG 工作流的入库步骤）。支持单个文件或目录（递归扫描并只处理 PDF/TXT/MD/DOCX）；按章节切分并抽取元数据（标题/作者/年份/DOI）；同时用本地 bge-small 模型生成向量（数据默认持久化在共享数据根的 kb/，可用 kb_root 覆盖；旧工作区 .kb 不再自动扫描）。已入库且内容未变的文件自动跳过；同一内容（sha256 相同）在其他路径已入库时标记为 duplicate 跳过（增量）。paths 用工作区内的相对路径或绝对路径。**省略 paths 时入默认收件箱 <DSH_HOME>/kb-rag/inbox**（Windows 通常是 C:\\Users\\<你>\\.dsh\\kb-rag\\inbox）：交互式会话会先问一次（默认收件箱 / 当前工作区 / 先不入库），问不了（MCP、TUI、超时）就直接用默认收件箱；收件箱为空时明确报错并给出该路径，不会假装入库成功。入库后用 kb_search 检索、kb_rag 问答、kb_stats 看统计。重复调用安全。metadata_only=true 只刷新元数据（秒级，不重切块/不重嵌入，适合引擎升级后让老库的标题/作者/DOI 生效）；rebuild=true 原地重灌库内全部已入库文档（不会因传目录而重复入库）；大批量会自动转后台并返回 job_id，用 kb_status 轮询。入库 PDF 时会顺带把插图裁下来存到 <库根>/figures/（KB_FIGURES_INGEST=0 可关；老库用 kb_figures 补）。budget_s：本批总墙钟上限（秒，0=不限）；超预算会把剩余条目跳过并记录，可用 KB_BATCH_BUDGET_S 设默认。",
     parameters: {
       // paths 与 rebuild 二选一：rebuild=true 时引擎按库内现有路径重灌，不需要 paths；
       // 都不传时走默认收件箱（先问一次，问不了用默认）。
       paths: { type: "array", items: { type: "string" }, description: "要入库的文件或目录路径列表。省略时入默认收件箱 <DSH_HOME>/kb-rag/inbox，交互式会话会先问一次；rebuild=true 时也不需要它。" },
-      kb_root: { type: "string", description: "知识库目录（默认：工作区下的 .kb）。" },
+      kb_root: { type: "string", description: "知识库目录（默认由共享数据根解析：单次 kb_root > KB_RAG_ROOT > config.json 的 kb_root / <data_root>/kb；旧工作区 .kb 不自动扫描）。" },
       force: { type: "boolean", description: "true 时强制重新解析并重新编码向量（默认 false）。" },
       metadata_only: { type: "boolean", description: "true 时只刷新元数据（重抽标题/作者/年份/期刊/DOI，秒级；不重切块、不重嵌入；内容已变的文件不动）。" },
       rebuild: { type: "boolean", description: "true 时原地重灌库内全部已入库文档（路径取自库内，可省略 paths）。大批量会自动转后台并返回 job_id。" },
@@ -3257,10 +3946,9 @@ function apply(ctx) {
     },
     output: { schema: { type: "json" }, render: withNotes("kb_ingest", renderIngest), presentationMeta: ingestMeta },
     timeoutMs: 1800000,
-    execute(args, exec) {
-      const root = kbRootOf(args, exec);
-      // 首次准备门：embed 模型没下载时，先给用户一次"现在下/稍后"的选择，
-      // 而不是让引擎在 get_embedder() 里静默下 95 MB（旧行为：调用挂住数分钟）。
+    async execute(args, exec) {
+      const root = await kbRootOf(args, exec);
+      // 安装未完成时先返回可操作的说明，不启动入库任务。
       return ingestSetupGate(exec, root).then(function (gate) {
         if (gate !== null && gate.blocked !== null) return gate.blocked;
         const probe = gate !== null && gate.probe ? gate.probe : null;
@@ -3325,16 +4013,16 @@ function apply(ctx) {
       rerank: { type: "boolean", description: "是否启用 bge-reranker-base 精排（默认 quick 关 / deep 开）。短术语查询想要更准时传 true，代价约 +0.5–1.5s。" },
       related: { type: "boolean", description: "true 时附带 related 关联文献列表（默认 quick 关 / deep 开，供补充建议引用）。" },
       strict: { type: "boolean", description: "严格模式：true 时答案仅基于本次检索结果，禁止补充库外知识/常识外延（默认继承 kb_scope 的 strict 设置）。" },
-      kb_root: { type: "string", description: "知识库目录（默认：工作区下的 .kb）。" },
+      kb_root: { type: "string", description: "知识库目录（默认由共享数据根解析：单次 kb_root > KB_RAG_ROOT > config.json 的 kb_root / <data_root>/kb；旧工作区 .kb 不自动扫描）。" },
       probe: { type: "boolean", description: "true 时只做意图探针：快速召回 Top-5 的标题/作者/年份，不返回正文、不生成答案（约 0.3s）。用于“开放问题但用户没说要多深”时先看一眼库里有什么、再决定是否问用户；事实问题不要用它。" },
       filters: filterSchema,
       ...evidenceParams,
     },
     output: { schema: { type: "json" }, render: withNotes("kb_search", renderSources), presentationMeta: sourcesMeta },
     presentCall: presentQueryCall,
-    execute(args, exec) {
+    async execute(args, exec) {
       const strict = args.strict === undefined ? stateOf(exec).strict : args.strict === true;
-      const root = kbRootOf(args, exec);
+      const root = await kbRootOf(args, exec);
       // 首次准备门（检索侧）：缺 embed → 本次纯关键词；缺 rerank → 本次关精排。
       // 两条都是"降级返回真结果"，绝不因为模型没下载就把调用挂住几分钟。
       const prep = prepareVectorCall(exec, root, {
@@ -3396,7 +4084,7 @@ function apply(ctx) {
       rerank: { type: "boolean", description: "是否启用精排（默认 quick 关 / deep 开）。短术语查询想要更准时传 true，代价约 +0.5–1.5s。" },
       related: { type: "boolean", description: "true 时附带 related 关联文献列表供补充建议引用（默认 quick 关 / deep 开）。" },
       strict: { type: "boolean", description: "严格模式：true 时仅基于 evidence 作答，禁止库外知识补充（默认继承 kb_scope 的 strict 设置）。" },
-      kb_root: { type: "string", description: "知识库目录（默认：工作区下的 .kb）。" },
+      kb_root: { type: "string", description: "知识库目录（默认由共享数据根解析：单次 kb_root > KB_RAG_ROOT > config.json 的 kb_root / <data_root>/kb；旧工作区 .kb 不自动扫描）。" },
       probe: { type: "boolean", description: "true 时只做意图探针（走 search）：快速召回 Top-5 的标题/作者/年份，不返回证据正文、不生成答案（约 0.3s）。用于“开放问题但用户没说要多深”时先看一眼库里有什么；确认粒度后再用正常调用作答。" },
       filters: filterSchema,
       ...evidenceParams,
@@ -3405,9 +4093,9 @@ function apply(ctx) {
     },
     output: { schema: { type: "json" }, render: withNotes("kb_rag", renderSources), presentationMeta: sourcesMeta },
     presentCall: presentQueryCall,
-    execute(args, exec) {
+    async execute(args, exec) {
       const strict = args.strict === undefined ? stateOf(exec).strict : args.strict === true;
-      const root = kbRootOf(args, exec);
+      const root = await kbRootOf(args, exec);
       if (args.probe === true) {
         // 探针同样走首次准备门：它也是 hybrid 检索，缺 embed 时不该在引擎里静默下载。
         const probe = prepareVectorCall(exec, root, { depth: "quick", mode: "hybrid" })
@@ -3469,11 +4157,11 @@ function apply(ctx) {
       depth: { type: "string", enum: ["block", "section", "doc"], description: "答案审计的回读深度（默认 section）：block=命中块±1；section=命中句所在整节；doc=该篇全文。" },
       refs: { type: "object", additionalProperties: true, description: "可选：本轮 evidence 的编号映射 `{n:{doc_id,seq}}`。传了会加做编号是否指向同一篇的硬校验（ref_mismatch）；不传也能审。" },
       top_k: { type: "integer", description: "每条 claim 在库内取几条候选原句（默认 3，上限 10）。" },
-      kb_root: { type: "string", description: "知识库目录（默认：工作区下的 .kb）。" },
+      kb_root: { type: "string", description: "知识库目录（默认由共享数据根解析：单次 kb_root > KB_RAG_ROOT > config.json 的 kb_root / <data_root>/kb；旧工作区 .kb 不自动扫描）。" },
     },
     output: { schema: { type: "json" }, render: withNotes("kb_verify", renderVerify), presentationMeta: verifyMeta },
-    execute(args, exec) {
-      const payload = { kb_root: kbRootOf(args, exec) };
+    async execute(args, exec) {
+      const payload = { kb_root: await kbRootOf(args, exec) };
       if (typeof args.answer === "string" && args.answer.trim()) {
         payload.answer = args.answer;
         if (args.claims !== undefined) payload.claims = args.claims;
@@ -3499,12 +4187,13 @@ function apply(ctx) {
       force: { type: "boolean", description: "true 时重抽（覆盖已落盘的图）；默认 false。" },
       all: { type: "boolean", description: "true 时对全库所有 PDF 补图（会明显耗时，适合一次性补库）。" },
       budget_s: { type: "number", description: "本批总墙钟上限（秒，0=不限；默认取环境变量 KB_BATCH_BUDGET_S）。超预算时剩余条目逐条记为 skipped、reason=budget（计入 totals.deferred），整批仍算跑完。" },
-      kb_root: { type: "string", description: "知识库目录（默认：工作区下的 .kb）。" },
+      kb_root: { type: "string", description: "知识库目录（默认由共享数据根解析：单次 kb_root > KB_RAG_ROOT > config.json 的 kb_root / <data_root>/kb；旧工作区 .kb 不自动扫描）。" },
     },
     output: { schema: { type: "json" }, render: renderFigures },
     // 全库补图是分钟级任务：给 30 分钟，与 kb_ingest 同一量级（单篇取图仍在百毫秒级）
     timeoutMs: 1800000,
-    execute(args, exec) {
+    async execute(args, exec) {
+      const root = await kbRootOf(args, exec);
       return runEngine("figures", {
         doc: args.doc,
         path: args.path,
@@ -3514,7 +4203,7 @@ function apply(ctx) {
         force: args.force === true,
         all: args.all === true,
         budget_s: args.budget_s,
-        kb_root: kbRootOf(args, exec),
+        kb_root: root,
       }, exec)
     },
   }));
@@ -3524,7 +4213,7 @@ function apply(ctx) {
     description: "把本地 Zotero 文献库中带 PDF 附件的文献批量迁移到知识库（轻量 RAG 工作流的 Zotero 接口）。读取 zotero.sqlite（默认自动定位 ~/Zotero、~/Documents/Zotero、%APPDATA% 配置；找不到时用 zotero_db 显式指定），解析每篇文献的元数据（标题/作者/年份/期刊/DOI）与 PDF 附件路径（storage 目录），逐篇解析入库并生成向量；已入库附件自动跳过，重复内容标记 duplicate 跳过（增量，可反复运行）。附件文件本体缺失的条目标记为 missing 并跳过（不尝试下载）。dry_run=true 时只列候选不写入；limit 限制迁移条数。budget_s：本批总墙钟上限（秒，0=不限）；超预算会把剩余条目跳过并记录，可用 KB_BATCH_BUDGET_S 设默认。",
     parameters: {
       zotero_db: { type: "string", description: "zotero.sqlite 显式路径（默认自动定位）。" },
-      kb_root: { type: "string", description: "知识库目录（默认：工作区下的 .kb）。" },
+      kb_root: { type: "string", description: "知识库目录（默认由共享数据根解析：单次 kb_root > KB_RAG_ROOT > config.json 的 kb_root / <data_root>/kb；旧工作区 .kb 不自动扫描）。" },
       limit: { type: "integer", description: "迁移条数上限（默认全部）。" },
       force: { type: "boolean", description: "true 时强制重新解析已入库附件（默认 false）。" },
       dry_run: { type: "boolean", description: "true 时只列候选文献，不导入（默认 false）。" },
@@ -3532,8 +4221,12 @@ function apply(ctx) {
     },
     output: { schema: { type: "json" }, render: withNotes("kb_zotero", renderIngest), presentationMeta: ingestMeta },
     timeoutMs: 1800000,
-    execute(args, exec) {
-      const root = kbRootOf(args, exec);
+    async execute(args, exec) {
+      const root = await kbRootOf(args, exec);
+      if (args.dry_run !== true) {
+        const gate = await ingestSetupGate(exec, root);
+        if (gate && gate.blocked) return gate.blocked;
+      }
       const payload = {
         zotero_db: args.zotero_db,
         kb_root: root,
@@ -3562,11 +4255,12 @@ function apply(ctx) {
     name: "kb_dedup",
     description: "清理知识库中的重复文档：删除 sha256 与早期文档相同的后来入库项（保留最早 id）并同步清除其分块/向量/缓存。返回 removed 与当前总数。反复调用安全。",
     parameters: {
-      kb_root: { type: "string", description: "知识库目录（默认：工作区下的 .kb）。" },
+      kb_root: { type: "string", description: "知识库目录（默认由共享数据根解析：单次 kb_root > KB_RAG_ROOT > config.json 的 kb_root / <data_root>/kb；旧工作区 .kb 不自动扫描）。" },
     },
     output: { schema: { type: "json" }, render: renderJson },
-    execute(args, exec) {
-      return runEngine("dedup", { kb_root: kbRootOf(args, exec) }, exec);
+    async execute(args, exec) {
+      const root = await kbRootOf(args, exec);
+      return runEngine("dedup", { kb_root: root }, exec);
     },
   }));
 
@@ -3574,21 +4268,22 @@ function apply(ctx) {
     name: "kb_clear",
     description: "清空知识库中的全部文献与索引（文档/分块/向量/缓存全部删除，不可恢复；数据库文件保留结构）。必须显式传 confirm: true 才会执行（否则拒绝）。清空后可重新 kb_ingest 或 kb_zotero 重建。",
     parameters: {
-      kb_root: { type: "string", description: "知识库目录（默认：工作区下的 .kb）。" },
+      kb_root: { type: "string", description: "知识库目录（默认由共享数据根解析：单次 kb_root > KB_RAG_ROOT > config.json 的 kb_root / <data_root>/kb；旧工作区 .kb 不自动扫描）。" },
       confirm: { type: "boolean", required: true, description: "必须显式传 true 确认清空全部文献。" },
     },
     output: { schema: { type: "json" }, render: renderJson },
-    execute(args, exec) {
-      return runEngine("clear", { kb_root: kbRootOf(args, exec), confirm: args.confirm === true }, exec);
+    async execute(args, exec) {
+      const root = await kbRootOf(args, exec);
+      return runEngine("clear", { kb_root: root, confirm: args.confirm === true }, exec);
     },
   }));
 
   reg(tool({
     name: "kb_fetch",
-    description: "按 DOI / arXiv ID 把论文 PDF 下载到本地目录（默认 ~/.kb-rag/downloads，可用 target_dir 覆盖）。按标准元标签与公开 API 解析地址，顺序为：arXiv 直连 → 出版商正式版（落地页 citation_pdf_url；在校园网/机构订阅网络下可直接取得订阅版 PDF，无需额外配置）→ 落地页内常见 pdf 链接 → 开放获取兜底（Unpaywall / Crossref）。只做常规抓取，不绕过付费墙、不访问 Sci-Hub、不伪造凭据。下载后不会自动进 Zotero——需用户手动在 Zotero 里「文件→添加文件」或拖入该目录 PDF 入库。落盘结构为 <目录>/<来源>/<年份>/<标题>__<内容哈希8>.pdf，并在 <目录>/manifest.json 维护索引（同一内容自动去重；旧版平铺文件保留原位，首次建索引时标记为 legacy）。budget_s：本批总墙钟上限（秒，0=不限）；超预算会把剩余条目跳过并记录，可用 KB_BATCH_BUDGET_S 设默认。",
+    description: "按 DOI / arXiv ID 把论文 PDF 下载到本地目录（默认 <kb_root>/downloads，可用 target_dir 覆盖）。按标准元标签与公开 API 解析地址，顺序为：arXiv 直连 → 出版商正式版（落地页 citation_pdf_url；在校园网/机构订阅网络下可直接取得订阅版 PDF，无需额外配置）→ 落地页内常见 pdf 链接 → 开放获取兜底（Unpaywall / Crossref）。只做常规抓取，不绕过付费墙、不访问 Sci-Hub、不伪造凭据。下载后不会自动进 Zotero——需用户手动在 Zotero 里「文件→添加文件」或拖入该目录 PDF 入库。落盘结构为 <目录>/<来源>/<年份>/<标题>__<内容哈希8>.pdf，并在 <目录>/manifest.json 维护索引（同一内容自动去重；旧版平铺文件保留原位，首次建索引时标记为 legacy）。budget_s：本批总墙钟上限（秒，0=不限）；超预算会把剩余条目跳过并记录，可用 KB_BATCH_BUDGET_S 设默认。",
     parameters: {
       identifiers: { type: "array", required: true, items: { type: "string" }, description: "DOI 或 arXiv ID 列表（如 10.5555/12345679 或 arXiv:2401.00001）。" },
-      target_dir: { type: "string", description: "下载目录（默认 ~/.kb-rag/downloads）；文件按 <来源>/<年份>/ 分层存放。" },
+      target_dir: { type: "string", description: "下载目录（默认 <kb_root>/downloads）；文件按 <来源>/<年份>/ 分层存放。" },
       ingest: { type: "boolean", description: "true 时下载完直接入库到知识库（等价于紧接着调一次 kb_ingest；增量入库按 sha256 自动跳过已入库文件，重复调用安全）。深挖模式里用它减少往返。" },
       budget_s: { type: "number", description: "本批总墙钟上限（秒，0=不限；默认取环境变量 KB_BATCH_BUDGET_S）。超预算时剩余条目逐条记为 skipped、reason=budget（计入 totals.deferred），整批仍算跑完。" },
       retry_skipped: { type: "boolean", description: "true 时忽略 .fetch-skips.json 里「上次拿不到」的记录，重新尝试这些标识符（换网络/登录后再试）。" },
@@ -3597,14 +4292,15 @@ function apply(ctx) {
     // 浏览器兜底 1 篇默认就要 ~255 s（引擎 180+(45+0+30)*n），300 s 会把结果掐掉；
     // 与 perform() 的 fetch deadline（870 s）留出余量。
     timeoutMs: 900000,
-    execute(args, exec) {
+    async execute(args, exec) {
+      const root = await kbRootOf(args, exec);
       askNetworkOnce(exec && exec.agent, exec);
       const network = { env: netEnv, proxy: { env: envProxyDetect() } };
       return runEngine("fetch", {
         identifiers: args.identifiers, target_dir: args.target_dir, network: network,
         // ingest=true：下载即入库（"深挖模式"里"找文献 → 入库 → 再查"少一次往返）
         ingest: args.ingest === true, budget_s: args.budget_s,
-        retry_skipped: args.retry_skipped === true, kb_root: kbRootOf(args, exec),
+        retry_skipped: args.retry_skipped === true, kb_root: root,
       }, exec);
     },
   }));
@@ -3626,8 +4322,8 @@ function apply(ctx) {
     // engine queue_run 的宿主 deadline 是 1800 s；旧 300 s 会先把长队列调用掐断，
     // 留下 running 条目。这里覆盖整个引擎窗口。
     timeoutMs: 1900000,
-    execute(args, exec) {
-      const root = kbRootOf(args, exec);
+    async execute(args, exec) {
+      const root = await kbRootOf(args, exec);
       if (args.action === "add") {
         return runEngine("queue_add", { identifiers: args.identifiers || [], note: args.note, kb_root: root }, exec);
       }
@@ -3688,7 +4384,7 @@ function apply(ctx) {
       save: { type: "boolean", description: "可选：true 时把本次设置写进工作区默认值（<工作区>/.kb-rag/state.json），以后新会话直接生效。" },
     },
     output: { schema: { type: "json" }, render: renderJson },
-    execute(args, exec) {
+    async execute(args, exec) {
       const st = stateOf(exec);
       // scope 是可选的：不传时本工具只返回当前会话设置（描述里承诺了"设置/查看"）
       const patch = {};
@@ -3699,11 +4395,12 @@ function apply(ctx) {
         patch.diligence = st.diligence;
       }
       if (args.save === true && Object.keys(patch).length > 0) {
-        savePersistedDefaults(patch, kbRootOf(args, exec), exec);
+        const root = await kbRootOf(args, exec);
+        savePersistedDefaults(patch, root, exec);
       }
       console.log("[kb-rag] query scope:", st.scope, "strict:", st.strict,
         "diligence:", st.diligence, "| session:", sessionKey(exec));
-      return Promise.resolve({
+      return {
         ok: true, scope: st.scope, strict: st.strict, diligence: st.diligence,
         saved: args.save === true && Object.keys(patch).length > 0,
         session: sessionKey(exec),
@@ -3713,7 +4410,7 @@ function apply(ctx) {
         diligence_note: st.diligence === "thorough"
           ? "深挖模式：不设检索调用上限；库内不足时按「kb_fetch 补库（ingest=true 可直接入库）→ 引文关联 → 增量入库 → 再查」循环，并把每轮新增/仍缺什么告诉用户。"
           : "默认纪律：一次提问最多 3 次检索，每次换实质策略；无命中就如实说明，不要反复重试。",
-      });
+      };
     },
   }));
 
@@ -3727,11 +4424,11 @@ function apply(ctx) {
       min_score: { type: "number", description: "归类阈值，默认 3；调大更保守，更多进 00-uncategorized。" },
       include_non_pdf: { type: "boolean", description: "是否把 md/txt/docx 也纳入（默认 false，只整理 PDF）。" },
       prune: { type: "boolean", description: "是否清理上次构建留下、这次不再产出的文件（默认 true；只删自己记录过的路径）。" },
-      kb_root: { type: "string", description: "知识库目录（默认：工作区下的 .kb）。" },
+      kb_root: { type: "string", description: "知识库目录（默认由共享数据根解析：单次 kb_root > KB_RAG_ROOT > config.json 的 kb_root / <data_root>/kb；旧工作区 .kb 不自动扫描）。" },
     },
     output: { schema: { type: "json" }, render: renderLibrary },
-    execute(args, exec) {
-      const root = kbRootOf(args, exec);
+    async execute(args, exec) {
+      const root = await kbRootOf(args, exec);
       const payload = { action: args.action || "build", kb_root: root };
       for (const k of ["target", "mode", "min_score", "include_non_pdf", "prune"]) {
         if (args[k] !== undefined && args[k] !== null && args[k] !== "") payload[k] = args[k];
@@ -3744,11 +4441,11 @@ function apply(ctx) {
     name: "kb_stats",
     description: "查看知识库统计：文档数、分块数、向量数、最近入库列表及数据库位置。用于检查哪些文档已入库、索引状态；检索无命中时先调它确认库里有什么。",
     parameters: {
-      kb_root: { type: "string", description: "知识库目录（默认：工作区下的 .kb）。" },
+      kb_root: { type: "string", description: "知识库目录（默认由共享数据根解析：单次 kb_root > KB_RAG_ROOT > config.json 的 kb_root / <data_root>/kb；旧工作区 .kb 不自动扫描）。" },
     },
     output: { schema: { type: "json" }, render: renderStats },
-    execute(args, exec) {
-      const root = kbRootOf(args, exec);
+    async execute(args, exec) {
+      const root = await kbRootOf(args, exec);
       // 统计顺带做一次**只读**体检：让"模型还没下载"在 kb_stats 里就看得见，
       // 而不是等用户第一次检索/入库卡住几分钟才发现。体检失败不影响统计本身。
       return Promise.all([
@@ -3776,10 +4473,10 @@ function apply(ctx) {
     description: "查询后台任务进度或结果。大批量入库（kb_ingest）会自动转后台并返回 job_id，用本工具轮询：running 时给出已处理篇数/错误数/分块数（长时间无进展会标 stale，疑似僵死），done 时给出 totals 与最近 20 条文件，error/not_found 时说明原因。宿主调用超时不会中断后台任务。",
     parameters: {
       job_id: { type: "string", required: true, description: "后台任务 id（kb_ingest 转后台时返回的 job_id，12 位十六进制）。" },
-      kb_root: { type: "string", description: "知识库目录（默认：工作区下的 .kb）。" },
+      kb_root: { type: "string", description: "知识库目录（默认由共享数据根解析：单次 kb_root > KB_RAG_ROOT > config.json 的 kb_root / <data_root>/kb；旧工作区 .kb 不自动扫描）。" },
     },
     output: { schema: { type: "json" }, render: renderStatus },
-    execute(args, exec) {
+    async execute(args, exec) {
       // 会话层任务（kb-setup-… / kb-ingest-…）不是引擎 job：它们的进度在 ctx.jobs 里。
       // 直接交给 job_output 更准，但模型很可能顺手拿这个 id 来问，别让它看到一条"id 非法"。
       const id = args.job_id ? String(args.job_id) : "";
@@ -3799,7 +4496,8 @@ function apply(ctx) {
           return Promise.resolve({ ok: false, error: "查不到该进度任务：" + id + "（用 job_list 看当前会话的后台任务）" });
         }
       }
-      return runEngine("status", { job_id: args.job_id, kb_root: kbRootOf(args, exec) }, exec);
+      const root = await kbRootOf(args, exec);
+      return runEngine("status", { job_id: args.job_id, kb_root: root }, exec);
     },
   }));
 
@@ -3834,10 +4532,9 @@ function apply(ctx) {
       name: "kb",
       description: "kb-rag 状态与控制：on / off / status / setup / kb / both / web / quick / deep / strict / format / thorough / normal / save / policy",
       input: { hint: "status | on | off | soft | hard | setup [embed|rerank|all] | kb | both | web | quick | deep | strict on|off | format <模板|auto> | thorough | normal | save | policy" },
-      handler: function (invocation) {
+      async handler(invocation) {
         const exec = { agent: invocation && invocation.agent };
         const st = stateOf(exec);
-        const root = kbRootOf({}, exec);
         const raw = (invocation && invocation.rawInput ? invocation.rawInput : "").trim().toLowerCase();
         const parts = raw.split(/\s+/).filter(Boolean);
         const cmd = parts[0] || "status";
@@ -3892,21 +4589,34 @@ function apply(ctx) {
             }
             break;
           case "setup": {
-            // 首次准备的手动入口：/kb setup [embed|rerank|all]
-            // 命令里没有 callId，所以只起任务、不等待（进度看会话头部任务面板）。
-            const which = arg === "rerank" ? ["rerank"] : (arg === "all" ? ["embed", "rerank"] : ["embed"]);
-            const running = findSessionJob("kb-setup", exec);
-            if (running !== null) {
-              lines.push("下载任务已在跑：`" + String(running.id) + "`（进度见会话头部「后台任务」面板）");
+            if (parts.length > 2 || !["", "embed", "rerank", "all"].includes(arg)) {
+              lines.push("完整安装请用 /kb setup。单独修复模型可用 /kb setup embed、rerank 或 all。");
               break;
             }
-            const jobId = startModelDownloadJob(which, exec, root);
-            if (jobId === null) {
-              lines.push("后台任务通道不可用（当前 agent preset 未挂载 jobs）：直接调用一次 kb_ingest / kb_search 会由引擎自行下载，期间无进度。");
+            const running = activeSetup || activeModelJob || findSessionJob("kb-setup", exec);
+            if (running) {
+              lines.push("已有准备任务 " + String(running.id) + "，请在后台任务面板查看进度。");
               break;
             }
-            lines.push("已在后台开始下载 " + which.map(modelNameOf).join(" + ") + "：`" + String(jobId) + "`");
-            lines.push("进度显示在会话头部「后台任务」面板（展开可看逐阶段明细），完成后即可入库/检索。");
+            st.setupDeferred = false;
+            const which = arg === "all" ? ["embed", "rerank"] : [arg];
+            let repairRoot = "";
+            if (arg) {
+              try {
+                repairRoot = await kbRootOf({}, exec);
+              } catch (e) {
+                lines.push("模型修复前需要先初始化共享数据根失败：" + String(e && e.message || e));
+                break;
+              }
+            }
+            const jobId = arg ? startModelDownloadJob(which, exec, repairRoot) : startFullSetup(exec);
+            if (jobId == null) {
+              lines.push("后台任务通道不可用。请运行随包的 scripts/install.ps1 或 scripts/install.sh，完成后重启 DSH。");
+              break;
+            }
+            lines.push((arg ? "正在修复 " + which.map(modelNameOf).join(" + ")
+              : "正在安装 Python 依赖和两个模型（模型共约 1.2 GB），最后会用临时 PDF 验收") + "。任务 " + String(jobId));
+            lines.push("请保持 DSH 打开，在会话头部的后台任务面板查看进度。完成后重试入库。");
             break;
           }
           case "policy":
@@ -3921,11 +4631,16 @@ function apply(ctx) {
             } catch (e) { lines.push("规则清单读取失败：" + String(e)); }
             break;
           case "save":
-            savePersistedDefaults({
-              scope: st.scope, strict: st.strict,
-              diligence: st.diligence, enabled: st.enabled, format: st.format,
-            }, root, exec);
-            lines.push("当前设置已写进工作区默认值（新会话直接生效）。");
+            try {
+              const saveRoot = await kbRootOf({}, exec);
+              savePersistedDefaults({
+                scope: st.scope, strict: st.strict,
+                diligence: st.diligence, enabled: st.enabled, format: st.format,
+              }, saveRoot, exec);
+              lines.push("当前设置已写进工作区默认值（新会话直接生效）。");
+            } catch (e) {
+              lines.push("保存工作区默认值失败：" + String(e && e.message || e));
+            }
             break;
           case "format": {
             if (!arg || arg === "?") {
@@ -3962,10 +4677,30 @@ function apply(ctx) {
           + " · 纪律 " + (st.diligence === "thorough" ? "深挖" : "默认")
           + " · 开关 " + switchText);
         lines.push("- 工具注册数：" + toolsRegistered() + " / " + TOTAL_TOOLS);
-        lines.push("- 状态文件：" + root + "/.kb-rag/state.json（`/kb save` 写入当前设置）");
-        lines.push("- 首次准备：`/kb setup [embed|rerank|all]` 后台下载模型（进度见会话头部任务面板）");
+        const rr = await rootStatusInfo(exec);
+        if (rr.ok) {
+          lines.push("- 状态文件：" + rr.kbRoot + "/.kb-rag/state.json（`/kb save` 写入当前设置）");
+          const pendingPrefix = rr.configExists ? "" : "尚未初始化，";
+          lines.push("- 数据根：" + pendingPrefix + rr.dataRoot + "（" + rr.dataRootSource + "） · 库根："
+            + pendingPrefix + rr.kbRoot + "（" + rr.kbRootSource + "）");
+          lines.push("- 模型缓存：" + rr.hfHubCache + "（" + rr.hfHubCacheSource + "）");
+          if (!rr.configExists) {
+            lines.push("- 初始化：尚未初始化，以上为推荐建议，未写入配置；请执行 /kb setup，或在首次实际使用工具时由引擎初始化。");
+          } else if (process.platform === "win32") {
+            lines.push("- 数据根提示：如为旧版自动选盘结果，请核对盘符；本版本不会自动迁移、删除或改写。");
+          }
+        } else {
+          lines.push("- 状态文件：尚未初始化（请执行 /kb setup）");
+          lines.push("- 数据根：" + String(rr.error || "尚未初始化，请执行 /kb setup"));
+          for (const w of (rr.warnings || [])) lines.push("- 数据根提示：" + w);
+        }
+        const install = setupRecord();
+        const ready = install && ["verified", "restart"].includes(install.status);
+        lines.push("- 首次准备：" + (setupBlock(true) || (ready
+          ? "已通过 PDF 入库、混合检索和重排验收。可导入第一篇带文字的 PDF。"
+          : "输入 /kb setup 一次装齐依赖和两个模型，并验收 PDF 检索。")));
         lines.push("- 可用：`/kb kb|both|web` 范围 · `/kb strict on|off` · "
-          + "`/kb format <模板|auto>` 答案格式 · `/kb setup [embed|rerank|all]` 预下载模型 · `/kb thorough|normal` 纪律 · "
+          + "`/kb format <模板|auto>` 答案格式 · `/kb setup [embed|rerank|all]` 单独修复模型 · `/kb thorough|normal` 纪律 · "
           + "`/kb off [hard|search]` · `/kb on` · `/kb policy` 提示规则");
         return { kind: "success", text: lines.join("\n") };
       },

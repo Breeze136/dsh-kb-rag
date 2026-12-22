@@ -13,12 +13,16 @@
   · `include_non_pdf` 默认把 .txt/.md 记进 skipped 并给原因，开了才纳入；
   · 源文件缺失 → 进 skipped 且不影响其他篇落位；
   · 标题里带 `../`、`..\\`、`<`、`:` 等字符时落位路径仍留在 target 内（`os.path.commonpath` 校验）；
-  · `taxonomy.json` 同键覆盖 / 新键追加；CLI 一次性调用输出单行 JSON。
+  · 引擎不内置任何领域分类表或关键词：没有 `<kb_root>/taxonomy.json` 时全部进
+    `00-uncategorized`；只有用户提供 taxonomy.json 后才按关键词归类；
+  · `taxonomy.json` 是唯一分类来源（文件里的领域 label/keywords 生效；坏文件按“无分类表”处理）；
+    CLI 一次性调用输出单行 JSON。
 
-夹具：fitz 生成 5 篇单页合成 PDF（石墨烯 CVD、石墨烯器件、铁电畴壁 taxonomy 夹具、磁铁矿
-taxonomy 夹具、会议记录）+ 2 篇 .txt/.md；题材以石墨烯为主，非石墨烯篇目只用于验证 engine
-默认 taxonomy 的分类功能（关键词是功能表，不是真实论文示例）。元数据（标题/作者/年份/期刊/DOI）
-入库后用 SQL 钉死，因此每篇的归类得分是确定的数值，不会随 PDF 元数据启发式漂移。
+夹具：fitz 生成 5 篇单页合成 PDF（石墨烯 CVD、石墨烯器件、占位领域甲的 alpha 样张、占位领域乙的
+gamma 样张、会议记录）+ 2 篇 .txt/.md；题材以石墨烯与占位词（alpha/beta/gamma/delta）为主。
+分类测试使用测试专用 `TEST_TAXONOMY`（运行时写入临时库根的 taxonomy.json，不是引擎内置表）。
+元数据（标题/作者/年份/期刊/DOI）入库后用 SQL 钉死，因此每篇的归类得分是确定的数值，
+不会随 PDF 元数据启发式漂移。
 无模型依赖（`needs_models: False`）：分类只读标题/期刊/正文关键词，不调模型；嵌入模型不可用时
 入库只建 0 向量，全部断言照旧成立（实测 vectors=0 同样全绿），全程不联网。
 """
@@ -60,17 +64,17 @@ PAPERS = {
         "We fabricate graphene field effect transistors and measure the contact resistance.",
         "The channel was transferred with a polymer support and patterned by lithography.",
     ],
-    "walls.pdf": [
-        "Conductive domain walls and polarization switching in a synthetic taxonomy sample", "",
+    "alpha.pdf": [
+        "Alpha response in a synthetic taxonomy sample", "",
         "Abstract",
-        "Conductive domain-wall test samples are examined for taxonomy classification.",
-        "The wall current scales with the applied bias in every measured region.",
+        "The alpha response is compared with a beta dosage in every trial.",
+        "A second line records only the synthetic control values.",
     ],
-    "magnetite.pdf": [
-        "Magnetite thin films with anisotropy in a synthetic taxonomy sample", "",
+    "beta.pdf": [
+        "Gamma pattern in a synthetic taxonomy sample", "",
         "Abstract",
-        "Epitaxial films show a strong exchange bias that depends on the growth temperature.",
-        "Magnetometry was performed at room temperature in a field of one tesla.",
+        "The gamma pattern is recorded together with a delta level in every trial.",
+        "A second line records only the synthetic control values.",
     ],
     "meeting.pdf": [
         "Weekly group meeting notes", "",
@@ -87,32 +91,51 @@ META = {
                          "Author A; Author B", 2024, "Carbon", "10.5555/12345678"),
     "graphene_transfer.pdf": ("Transfer-free graphene transistors on sapphire",
                               "Author C", 2022, "Example Journal", None),
-    "walls.pdf": ("Conductive domain walls and polarization switching in a synthetic taxonomy sample",
+    "alpha.pdf": ("Alpha response in a synthetic taxonomy sample",
                   "Author D; Author E", 2020, "Example Journal", None),
-    "magnetite.pdf": ("Magnetite thin films with anisotropy in a synthetic taxonomy sample",
-                      "Author F", 2021, "Example Journal", "10.5555/87654321"),
+    "beta.pdf": ("Gamma pattern in a synthetic taxonomy sample",
+                 "Author F", 2021, "Example Journal", "10.5555/87654321"),
     "meeting.pdf": ("Weekly group meeting notes", None, None, None, None),
 }
 
 # 由「作者姓氏 + 年 + 标题」拼出的确定性落位路径（`_lib_filename` 的契约）
 REL_EXPECTED = {
     "graphene_cvd.pdf":
-        "2d-materials/growth/A 2024 - Graphene growth by chemical vapour deposition on copper foils.pdf",
+        "graphene-example/growth/A 2024 - Graphene growth by chemical vapour deposition on copper foils.pdf",
     "graphene_transfer.pdf":
-        "2d-materials/transfer-devices/C 2022 - Transfer-free graphene transistors on sapphire.pdf",
-    "walls.pdf":
-        "ferroelectrics/domains/D 2020 - Conductive domain walls and polarization switching in "
-        "a synthetic taxonomy sample.pdf",
-    "magnetite.pdf":
-        "magnetism/thin-films/F 2021 - Magnetite thin films with anisotropy in a synthetic "
-        "taxonomy sample.pdf",
+        "graphene-example/devices/C 2022 - Transfer-free graphene transistors on sapphire.pdf",
+    "alpha.pdf":
+        "alpha-example/s1/D 2020 - Alpha response in a synthetic taxonomy sample.pdf",
+    "beta.pdf":
+        "beta-example/first/F 2021 - Gamma pattern in a synthetic taxonomy sample.pdf",
     "meeting.pdf":
         "00-uncategorized/general/Unknown n.d. - Weekly group meeting notes.pdf",
 }
-# 同一批夹具的确定得分：标题命中 ×3 + 正文命中 ×1（同一关键词只计一次），按当前
-# DEFAULT_TAXONOMY 的关键词集合算出；改分类表或匹配规则时这里要跟着更新。
-SCORE_EXPECTED = {"graphene_cvd.pdf": 4, "graphene_transfer.pdf": 3, "walls.pdf": 9,
-                  "magnetite.pdf": 10}
+# 测试专用分类表（只在临时库根写 taxonomy.json；引擎 DEFAULT_TAXONOMY 为空）。
+TEST_TAXONOMY = {
+    "graphene-example": {
+        "label": "石墨烯示例",
+        "keywords": ["graphene", "monolayer"],
+        "subdomains": {
+            "growth": ["chemical vapour deposition", "nucleate", "monolayer"],
+            "devices": ["transistor", "transfer", "contact"],
+        },
+    },
+    "alpha-example": {
+        "label": "占位领域甲",
+        "keywords": ["alpha", "beta"],
+        "subdomains": {"s1": ["alpha"], "s2": ["beta"]},
+    },
+    "beta-example": {
+        "label": "占位领域乙",
+        "keywords": ["gamma", "delta"],
+        "subdomains": {"first": ["gamma"], "second": ["delta"]},
+    },
+}
+# 同一批夹具的确定得分：标题命中 ×3 + 正文命中 ×1（同一关键词只计一次），按 TEST_TAXONOMY 算出；
+# 改分类表或匹配规则时这里要跟着更新。
+SCORE_EXPECTED = {"graphene_cvd.pdf": 4, "graphene_transfer.pdf": 3, "alpha.pdf": 4,
+                  "beta.pdf": 4}
 
 
 # ------------------------------------------------------------------ 小工具
@@ -189,15 +212,8 @@ def _run(ctx, k):
     tax = k.DEFAULT_TAXONOMY
     ctx.check("UNCATEGORIZED 常量就是 00-uncategorized", k.UNCATEGORIZED == UNCATEGORIZED,
               k.UNCATEGORIZED)
-    ctx.check("DEFAULT_TAXONOMY 是 7 个领域，每个都有 label/keywords/subdomains",
-              len(tax) == 7 and all(isinstance(v.get("label"), str) and v.get("label")
-                                    and isinstance(v.get("keywords"), list) and v["keywords"]
-                                    and isinstance(v.get("subdomains"), dict) and v["subdomains"]
-                                    for v in tax.values()),
-              "domains=%d" % len(tax))
-    ctx.check("7 个领域的 label 互不重复（目录名/CSV 不会撞车）",
-              len({v["label"] for v in tax.values()}) == 7,
-              sorted(v["label"] for v in tax.values()))
+    ctx.check("DEFAULT_TAXONOMY 为空：引擎不内置任何领域分类表或关键词",
+              tax == {}, sorted(tax))
 
     mini = {"d1": {"label": "D1", "keywords": ["alpha", "beta"],
                    "subdomains": {"s1": ["alpha"], "s2": ["beta"]}}}
@@ -211,25 +227,30 @@ def _run(ctx, k):
     got0 = k._library_classify({"title": "nothing here", "journal": ""}, "", mini, 3)
     ctx.check("一个关键词都不命中 → 得分 0 且进 00-uncategorized",
               got0 == (UNCATEGORIZED, "general", 0, []), got0)
+    got_no_tax = k._library_classify(row, "alpha beta gamma", {}, 3)
+    ctx.check("分类表为空 → 正文全是关键词也不归类（00-uncategorized，得分 0）",
+              got_no_tax == (UNCATEGORIZED, "general", 0, []), got_no_tax)
 
     tdir = ctx.tmpdir("taxonomy_pure")
-    base = k._library_taxonomy(str(tdir))
+    none_yet = k._library_taxonomy(str(tdir))
     (tdir / "taxonomy.json").write_text(json.dumps({
-        "2d-materials": {"label": "二维覆盖", "keywords": ["zzz"]},
-        "my-domain": {"label": "自建", "keywords": ["qqq"]}}, ensure_ascii=False), encoding="utf-8")
-    merged = k._library_taxonomy(str(tdir))
+        "d1": {"label": "示例领域", "keywords": ["alpha"],
+               "subdomains": {"s1": ["alpha"]}},
+        "d2": {"label": "另一个示例", "keywords": ["qqq"]}}, ensure_ascii=False), encoding="utf-8")
+    loaded = k._library_taxonomy(str(tdir))
     (tdir / "taxonomy.json").write_text("{ 这不是合法 JSON", encoding="utf-8")
     broken = k._library_taxonomy(str(tdir))
     (tdir / "taxonomy.json").unlink()
-    ctx.check("taxonomy.json：同键覆盖 label/keywords、新键追加（7 → 8 个领域）",
-              len(merged) == 8 and merged["2d-materials"]["label"] == "二维覆盖"
-              and merged["2d-materials"]["keywords"] == ["zzz"]
-              and merged["my-domain"]["label"] == "自建",
-              "len=%d label=%s kw=%s" % (len(merged), merged["2d-materials"]["label"],
-                                         merged["2d-materials"]["keywords"]))
-    ctx.check("坏 taxonomy.json 不阻断构建（沿用默认表）",
-              len(broken) == 7 and broken["2d-materials"]["label"] == base["2d-materials"]["label"],
-              (len(broken), broken["2d-materials"]["label"]))
+    ctx.check("没有 taxonomy.json → 空分类表（没有可回落的默认领域）",
+              none_yet == {}, sorted(none_yet))
+    ctx.check("taxonomy.json 是唯一分类表来源：读到 d1/d2 的 label、keywords 与子领域",
+              len(loaded) == 2 and loaded["d1"]["label"] == "示例领域"
+              and loaded["d1"]["keywords"] == ["alpha"]
+              and loaded["d1"]["subdomains"] == {"s1": ["alpha"]}
+              and loaded["d2"]["label"] == "另一个示例",
+              loaded)
+    ctx.check("坏 taxonomy.json 不阻断构建，也不回落到任何内置表（按空表处理）",
+              broken == {}, sorted(broken))
 
     ctx.check("无作者无年份 → 'Unknown n.d. - 标题.pdf'",
               k._lib_filename({"authors": None, "year": None, "title": "untitled thing"})
@@ -278,8 +299,19 @@ def _run(ctx, k):
     ctx.check("库内 kind 分布：pdf=5、txt=1、md=1（非 PDF 走 include_non_pdf 分支）",
               kinds == {"pdf": 5, "txt": 1, "md": 1}, kinds)
 
-    # —— C. plan / stats 只读 ——
-    ctx.info("—— C. plan / stats 只读不落盘 ——")
+    # —— C. plan / stats 只读；无 taxonomy.json 时不做自动归类 ——
+    ctx.info("—— C. plan / stats 只读；无 taxonomy.json 不做自动归类 ——")
+    empty_plan = k.cmd_library({"action": "plan", "kb_root": str(kb)})
+    ctx.check("未提供 taxonomy.json：5 篇全部 00-uncategorized/general，configured=false",
+              empty_plan["uncategorized"] == 5
+              and empty_plan.get("taxonomy") == {"configured": False, "domains": 0}
+              and all(f["rel"].startswith(UNCATEGORIZED + "/general/")
+                      for f in empty_plan["files"])
+              and "未配置分类表" in str(empty_plan.get("note") or ""),
+              (empty_plan.get("taxonomy"), empty_plan.get("files", [])[:1]))
+    # 从这里开始写入测试专用分类表（真实用户自己的 taxonomy.json 才驱动分类；不是引擎内置）
+    (kb / "taxonomy.json").write_text(
+        json.dumps(TEST_TAXONOMY, ensure_ascii=False, indent=2), encoding="utf-8")
     plan_holder = ctx.tmpdir("plan_holder")
     plan_target = plan_holder / "lib-not-created"
     stats_target = ctx.sandbox / "stats-not-created"
@@ -295,6 +327,9 @@ def _run(ctx, k):
               plan["docs"] == 5 and len(plan["files"]) == 5
               and "placed" not in plan and "pruned" not in plan,
               "docs=%s files=%d" % (plan["docs"], len(plan["files"])))
+    ctx.check("写入 taxonomy.json 后生效：taxonomy.configured=true、domains=3",
+              plan.get("taxonomy") == {"configured": True, "domains": 3},
+              plan.get("taxonomy"))
     ctx.check("stats 的 action 原样回显、docs 与 plan 一致",
               stats["action"] == "stats" and stats["docs"] == 5, (stats["action"], stats["docs"]))
     missing_kb = ctx.sandbox / "no-such-kb"
@@ -338,7 +373,7 @@ def _run(ctx, k):
               len(_placed_files(lib)) == 5 and META_FILES <= _files(lib),
               "files=%d meta=%s" % (len(_placed_files(lib)),
                                     sorted(META_FILES & _files(lib))))
-    ctx.check("00-uncategorized 只装低分那篇（会议记录，得分 1）",
+    ctx.check("00-uncategorized 只装低分那篇（会议记录，得分 0）",
               b["uncategorized"] == 1
               and [r for r in rels if r.startswith(UNCATEGORIZED + "/")]
               == [REL_EXPECTED["meeting.pdf"]],
@@ -347,8 +382,8 @@ def _run(ctx, k):
               sum(1 for r in rels if not r.startswith(UNCATEGORIZED + "/")) == 4,
               sorted({r.split("/")[0] for r in rels}))
     counts = {d: v["count"] for d, v in b["domains"].items()}
-    ctx.check("domains 汇总：2d-materials 2 篇、ferroelectrics/magnetism/uncategorized 各 1 篇",
-              counts == {"2d-materials": 2, "ferroelectrics": 1, "magnetism": 1,
+    ctx.check("domains 汇总：graphene-example 2 篇、alpha-example/beta-example/uncategorized 各 1 篇",
+              counts == {"graphene-example": 2, "alpha-example": 1, "beta-example": 1,
                          UNCATEGORIZED: 1}, counts)
 
     header, rows = _csv_rows(lib / "index.csv")
@@ -360,7 +395,7 @@ def _run(ctx, k):
     by_doi = {r[7]: r for r in rows if r[7]}
     grow = by_doi.get("10.5555/12345678")
     ctx.check("石墨烯 CVD 行：领域/领域ID/子领域/年份/期刊/得分都对",
-              bool(grow) and grow[0] == "二维材料" and grow[1] == "2d-materials"
+              bool(grow) and grow[0] == "石墨烯示例" and grow[1] == "graphene-example"
               and grow[2] == "growth" and grow[5] == "2024" and grow[6] == "Carbon"
               and grow[13] == str(SCORE_EXPECTED["graphene_cvd.pdf"]),
               (grow[:7] + [grow[13]]) if grow else None)
@@ -453,7 +488,7 @@ def _run(ctx, k):
               "%d/%d dirs=%s" % (b9["uncategorized"], b9["placed"], sorted(top9)))
     ctx.check("阈值提高后 00-uncategorized 从 1 篇变 5 篇、领域目录消失",
               b["uncategorized"] == 1 and b9["uncategorized"] == 5
-              and not (l999 / "2d-materials").exists(),
+              and not (l999 / "graphene-example").exists(),
               (b["uncategorized"], b9["uncategorized"]))
     scores999 = sorted(int(r[13]) for r in _csv_rows(l999 / "index.csv")[1])
     ctx.check("min_score=999 的 index.csv 仍是 5 行，得分列写的是 plan 报的原始分（未被阈值裁剪）",
@@ -479,20 +514,20 @@ def _run(ctx, k):
 
     # —— I. 源文件缺失 ——
     ctx.info("—— I. 源文件缺失 ——")
-    walls = src / "walls.pdf"
-    bak = src / "walls.pdf.bak"
+    walls = src / "alpha.pdf"
+    bak = src / "alpha.pdf.bak"
     walls.rename(bak)
     lmiss = ctx.sandbox / "lib-missing"
     try:
         bm = k.cmd_library({"action": "build", "kb_root": str(kb), "target": str(lmiss)})
     finally:
         bak.rename(walls)
-    miss = [s for s in bm["skipped"] if Path(s["path"]).name == "walls.pdf"]
-    ctx.check("源文件缺失：walls.pdf 进 skipped，原因是「源文件不存在」",
+    miss = [s for s in bm["skipped"] if Path(s["path"]).name == "alpha.pdf"]
+    ctx.check("源文件缺失：alpha.pdf 进 skipped，原因是「源文件不存在」",
               len(miss) == 1 and miss[0]["reason"] == "源文件不存在", miss)
     mrels = {f["rel"] for f in bm["files"]}
     ctx.check("源文件缺失不影响其他 4 篇落位（rel == 预期去掉那一篇）",
-              bm["placed"] == 4 and mrels == set(REL_EXPECTED.values()) - {REL_EXPECTED["walls.pdf"]},
+              bm["placed"] == 4 and mrels == set(REL_EXPECTED.values()) - {REL_EXPECTED["alpha.pdf"]},
               sorted(mrels))
 
     # —— J. 路径安全 ——
@@ -509,7 +544,7 @@ def _run(ctx, k):
     finally:
         db = k.connect(str(kb))
         db.execute("UPDATE docs SET title=? WHERE path=?",
-                   (META["walls.pdf"][0], str(walls.resolve())))
+                   (META["alpha.pdf"][0], str(walls.resolve())))
         db.commit()
         db.close()
     after_top = {p.name for p in ctx.sandbox.iterdir()}
@@ -529,36 +564,46 @@ def _run(ctx, k):
               and "_script_" in evil[0] and "C__temp" in evil[0],
               evil)
 
-    # —— K. taxonomy.json 覆盖 / 追加 ——
-    ctx.info("—— K. taxonomy.json 覆盖 ——")
+    # —— K. 用户 taxonomy.json 是唯一分类来源；删掉后不再自动归类 ——
+    ctx.info("—— K. taxonomy.json 覆盖 / 删除后的行为 ——")
     taxfile = kb / "taxonomy.json"
     taxfile.write_text(json.dumps({
-        "ferroelectrics": {"keywords": []},            # 同键覆盖：清空关键词 → 该领域不再命中
+        "graphene-example": {"keywords": []},          # 同键清空关键词 → 该领域不再命中
         "my-domain": {"label": "自建领域",
-                      "keywords": ["domain wall", "conductive domain", "polarization"],
-                      "subdomains": {"special": ["wall current", "bias"]}},
+                      "keywords": ["alpha", "synthetic"],
+                      "subdomains": {"special": ["alpha"]}},
     }, ensure_ascii=False), encoding="utf-8")
     ltax = ctx.sandbox / "lib-tax"
     try:
         btax = k.cmd_library({"action": "build", "kb_root": str(kb), "target": str(ltax)})
         tax_state = _state(ltax)
     finally:
-        taxfile.unlink()
-    walls_rel = [r for r, v in tax_state["files"].items() if Path(v["src"]).name == "walls.pdf"]
-    ctx.check("覆盖生效：铁电畴壁那篇改归自建领域 my-domain/special",
+        taxfile.write_text(json.dumps(TEST_TAXONOMY, ensure_ascii=False), encoding="utf-8")
+    walls_rel = [r for r, v in tax_state["files"].items() if Path(v["src"]).name == "alpha.pdf"]
+    ctx.check("用户分类表生效：alpha.pdf 归入自建领域 my-domain/special",
               len(walls_rel) == 1 and walls_rel[0].startswith("my-domain/special/"), walls_rel)
     trow = next((r for r in _csv_rows(ltax / "index.csv")[1]
-                 if r[3].startswith("Conductive domain walls")), None)
+                 if r[3].startswith("Alpha response")), None)
     ctx.check("index.csv 的领域列写自建 label「自建领域」、领域ID 写 my-domain",
               bool(trow) and trow[0] == "自建领域" and trow[1] == "my-domain",
               trow[:3] if trow else None)
-    ctx.check("ferroelectrics 关键词被清空后不再产出该领域目录",
-              not (ltax / "ferroelectrics").exists() and "ferroelectrics" not in btax["domains"],
+    ctx.check("graphene-example 关键词被清空后不再产出该领域目录",
+              not (ltax / "graphene-example").exists() and "graphene-example" not in btax["domains"],
               sorted(btax["domains"]))
-    back = k.cmd_library({"action": "plan", "kb_root": str(kb)})
-    back_walls = [f["rel"] for f in back["files"] if "Conductive domain walls" in f["rel"]]
-    ctx.check("删掉 taxonomy.json 后回落默认分类（walls 回到 ferroelectrics/domains）",
-              back_walls == [REL_EXPECTED["walls.pdf"]], back_walls)
+    taxfile.unlink()
+    try:
+        back = k.cmd_library({"action": "plan", "kb_root": str(kb)})
+        back_empty = k.cmd_library({"action": "build", "kb_root": str(kb),
+                                    "target": str(ctx.sandbox / "lib-no-tax")})
+    finally:
+        taxfile.write_text(json.dumps(TEST_TAXONOMY, ensure_ascii=False), encoding="utf-8")
+    ctx.check("删掉 taxonomy.json 后不回落任何内置分类：5 篇全进 00-uncategorized",
+              back["uncategorized"] == 5 and back["taxonomy"]["configured"] is False
+              and all(f["rel"].startswith(UNCATEGORIZED + "/") for f in back["files"]),
+              (back["uncategorized"], back.get("taxonomy")))
+    ctx.check("无 taxonomy.json 的 build 只产出 00-uncategorized 目录",
+              {f["rel"].split("/")[0] for f in back_empty["files"]} == {UNCATEGORIZED},
+              sorted({f["rel"].split("/")[0] for f in back_empty["files"]}))
 
     # —— L. prune ——
     ctx.info("—— L. prune 只删自己记录过的路径 ——")
@@ -566,7 +611,7 @@ def _run(ctx, k):
     k.cmd_library({"action": "build", "kb_root": str(kb), "target": str(lprune)})
     user_file = lprune / "my-own-notes.pdf"
     user_file.write_bytes(b"user file, not created by kb_library")
-    old_walls = REL_EXPECTED["walls.pdf"]
+    old_walls = REL_EXPECTED["alpha.pdf"]
     old_meeting = REL_EXPECTED["meeting.pdf"]
     db = k.connect(str(kb))
     db.execute("UPDATE docs SET title=? WHERE path=?",
@@ -590,8 +635,8 @@ def _run(ctx, k):
               and len(_state(lprune)["files"]) == 4,
               (len(_csv_rows(lprune / "index.csv")[1]), len(_state(lprune)["files"])))
 
-    magnet = src / "magnetite.pdf"
-    keep_rel = REL_EXPECTED["magnetite.pdf"]
+    magnet = src / "beta.pdf"
+    keep_rel = REL_EXPECTED["beta.pdf"]
     db = k.connect(str(kb))
     db.execute("UPDATE docs SET title=? WHERE path=?",
                ("Taxonomy sample B renamed", str(magnet.resolve())))
@@ -607,7 +652,7 @@ def _run(ctx, k):
     finally:
         db = k.connect(str(kb))
         db.execute("UPDATE docs SET title=? WHERE path=?",
-                   (META["magnetite.pdf"][0], str(magnet.resolve())))
+                   (META["beta.pdf"][0], str(magnet.resolve())))
         db.commit()
         db.close()
 
@@ -617,8 +662,8 @@ def _run(ctx, k):
     lforce = ctx.sandbox / "lib-force"
     k.cmd_library({"action": "build", "kb_root": str(kb), "target": str(lkeep)})
     k.cmd_library({"action": "build", "kb_root": str(kb), "target": str(lforce)})
-    magnet_rel = REL_EXPECTED["magnetite.pdf"]
-    moved = src / "magnetite.pdf.moved"
+    magnet_rel = REL_EXPECTED["beta.pdf"]
+    moved = src / "beta.pdf.moved"
     magnet.rename(moved)
     try:
         bl = k.cmd_library({"action": "build", "kb_root": str(kb), "target": str(lkeep)})
@@ -664,13 +709,18 @@ def _run(ctx, k):
     # —— N. CLI 契约 ——
     ctx.info("—— N. CLI 一次性调用 ——")
     cli = ctx.tmpdir("cli")
-    cli_kb = cli / ".kb"
+    cli_cfg = cli / "config.json"
+    cli_data = cli / "data root"
+    cli_cfg.write_text(json.dumps({"version": 1, "data_root": str(cli_data)}), encoding="utf-8")
+    cli_kb = cli_data / "kb"
     k.cmd_ingest({"paths": [str(cvd)], "kb_root": str(cli_kb)})
+    cli_env = dict(os.environ, PYTHONIOENCODING="utf-8", KB_RAG_CONFIG=str(cli_cfg))
+    cli_env.pop("KB_RAG_ROOT", None)
     proc = subprocess.run([sys.executable, str(REPO / "kb_engine.py"), "library",
                            '{"action":"plan"}'],
                           capture_output=True, text=True, encoding="utf-8", errors="replace",
                           cwd=str(cli), timeout=180,
-                          env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+                          env=cli_env)
     lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
     try:
         payload = json.loads(proc.stdout.strip())
@@ -680,11 +730,11 @@ def _run(ctx, k):
     ctx.check("CLI `library '{\"action\":\"plan\"}'`：rc=0、stdout 恰好一行合法 JSON",
               proc.returncode == 0 and len(lines) == 1 and payload is not None,
               "rc=%s lines=%d err=%s" % (proc.returncode, len(lines), last_err))
-    ctx.check("CLI 输出 ok=true / action=plan / docs=1（默认 kb_root=.kb）",
+    ctx.check("CLI 输出 ok=true / action=plan / docs=1（默认按共享 config.json 的 data_root/kb）",
               bool(payload) and payload.get("ok") is True and payload.get("action") == "plan"
               and payload.get("docs") == 1,
               payload and {kk: payload.get(kk) for kk in ("ok", "action", "docs")})
-    ctx.check("CLI plan 不落盘（<cwd>/.kb/library 未被创建）",
+    ctx.check("CLI plan 不落盘（<data_root>/kb/library 未被创建）",
               not (cli_kb / "library").exists(), sorted(_files(cli_kb)))
 
     # —— O. 发布前评审修复回归：落位失败可见 / 旧副本不误删 / 空库不清索引 / copy 幂等 ——
@@ -704,7 +754,7 @@ def _run(ctx, k):
     # O2. 落位失败必须出现在 skipped/failed_place 里（旧实现被提前快照吞掉）
     lfail = ctx.sandbox / "lib-fail"
     lfail.mkdir(parents=True, exist_ok=True)
-    (lfail / "2d-materials").write_text("occupied", encoding="utf-8")
+    (lfail / "graphene-example").write_text("occupied", encoding="utf-8")
     bf = k.cmd_library({"action": "build", "kb_root": str(kb), "target": str(lfail)})
     reasons = " ".join(str(x.get("reason") or "") for x in (bf.get("skipped") or []))
     ctx.check("落位失败进入响应：failed_place≥1 且 skipped 带原因（不再静默丢）",
@@ -719,12 +769,12 @@ def _run(ctx, k):
     # O3. 本次落位失败时，旧副本不得被 prune 掉
     lkeep2 = ctx.sandbox / "lib-keep-failure"
     k.cmd_library({"action": "build", "kb_root": str(kb), "target": str(lkeep2)})
-    old_walls_rel = [r for r in _placed_files(lkeep2) if "D 2020 -" in r]  # L 段把 walls 标题改过，用文件名前缀定位
-    # 换到一个**当前不存在**的领域（oxide-epitaxy），用同名文件占住它，制造"新落位失败"。
-    (lkeep2 / "oxide-epitaxy").write_text("occupied", encoding="utf-8")
+    old_walls_rel = [r for r in _placed_files(lkeep2) if "D 2020 -" in r]  # L 段把 alpha 这块样张的标题改过，用文件名前缀定位
+    # 标题改到占位领域 alpha-example（当前不在 lkeep2 里），用同名文件占住它，制造"新落位失败"。
+    (lkeep2 / "alpha-example").write_text("occupied", encoding="utf-8")
     db = k.connect(str(kb))
     db.execute("UPDATE docs SET title=? WHERE path=?",
-               ("Oxide thin films on sapphire", str(walls.resolve())))
+               ("Alpha response relocated for failure test", str(walls.resolve())))
     db.commit()
     db.close()
     try:
@@ -737,7 +787,7 @@ def _run(ctx, k):
                   {"old": old_walls_rel, "pruned_names": kept, "still": still})
     finally:
         db = k.connect(str(kb))
-        db.execute("UPDATE docs SET title=? WHERE path=?", (META["walls.pdf"][0], str(walls.resolve())))
+        db.execute("UPDATE docs SET title=? WHERE path=?", (META["alpha.pdf"][0], str(walls.resolve())))
         db.commit()
         db.close()
 
